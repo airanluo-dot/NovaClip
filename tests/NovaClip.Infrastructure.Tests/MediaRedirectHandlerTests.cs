@@ -34,9 +34,9 @@ public sealed class MediaRedirectHandlerTests
         Assert.Equal(new Uri("https://media.example.test/next"), redirected.RequestUri);
         Assert.Equal("bytes=100-199", redirected.Headers.Range!.ToString());
         Assert.Equal("NovaClipTest/1.0", redirected.Headers.UserAgent.ToString());
-        Assert.Equal(request.Headers.Referrer, redirected.Headers.Referrer);
+        Assert.Equal(new Uri("https://www.bilibili.com/"), redirected.Headers.Referrer);
         Assert.Equal("https://www.bilibili.com", Assert.Single(redirected.Headers.GetValues("Origin")));
-        Assert.Equal("test_cookie=dummy", Assert.Single(redirected.Headers.GetValues("Cookie")));
+        Assert.False(redirected.Headers.Contains("Cookie"));
         Assert.Equal("Bearer dummy", redirected.Headers.Authorization!.ToString());
         Assert.Null(redirected.Headers.Host);
         Assert.True(intermediateContent.IsDisposed);
@@ -75,6 +75,42 @@ public sealed class MediaRedirectHandlerTests
         }
         Assert.True(request.Headers.Contains("Cookie"));
         Assert.NotNull(request.Headers.Authorization);
+    }
+
+    [Theory]
+    [InlineData("https://user:password@page.example.test:8443/watch?p=2#fragment", "https://page.example.test:8443/file", "https://page.example.test:8443/watch?p=2")]
+    [InlineData("https://user:password@page.example.test:8443/watch?p=2#fragment", "https://cdn.example.test/file", "https://page.example.test:8443/")]
+    [InlineData("https://page.example.test/watch?p=2", "https://page.example.test:8443/file", "https://page.example.test/")]
+    [InlineData("https://page.example.test/watch?p=2", "http://page.example.test/file", null)]
+    [InlineData("file:///tmp/media", "https://cdn.example.test/file", null)]
+    public void StrictReferrerUsesOnlyThePermittedParts(string referrer, string target, string? expected)
+    {
+        Assert.Equal(expected, MediaReferrerPolicy.ForDestination(new Uri(referrer), new Uri(target))?.AbsoluteUri);
+    }
+
+    [Fact]
+    public async Task QueryOnlyRedirectPreservesSamePathCookieWhileDowngradeDropsReferrerPermanently()
+    {
+        var transport = new RecordingHandler((_, count) => count switch
+        {
+            1 => Redirect(HttpStatusCode.Found, "?part=2"),
+            2 => Redirect(HttpStatusCode.Found, "http://media.example.test/video"),
+            3 => Redirect(HttpStatusCode.Found, "https://media.example.test/video"),
+            _ => new HttpResponseMessage(HttpStatusCode.OK)
+        });
+        using var client = new HttpMessageInvoker(new MediaRedirectHandler(transport));
+        using var request = Request("GET");
+        request.Headers.Referrer = new Uri("https://media.example.test/watch?p=2#private");
+        using var response = await client.SendAsync(request, CancellationToken.None);
+
+        Assert.Equal("test_cookie=dummy", Assert.Single(transport.Requests[1].Headers.GetValues("Cookie")));
+        Assert.Equal("https://media.example.test/watch?p=2", transport.Requests[1].Headers.Referrer?.AbsoluteUri);
+        foreach (var hop in transport.Requests.Skip(2))
+        {
+            Assert.Null(hop.Headers.Referrer);
+            Assert.False(hop.Headers.Contains("Cookie"));
+            Assert.Null(hop.Headers.Authorization);
+        }
     }
 
     [Fact]

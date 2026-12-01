@@ -136,11 +136,35 @@ internal static class BrowserMediaAcceptance
         var originalSettings = AppServices.Settings.Capture();
         Guid? downloadId = null;
         CoreWebView2? tracedView = null;
+        var mediaResponses = new Queue<(string AddressHash, int Status, bool RangeRequested)>();
+        void OnMediaResponse(CoreWebView2 sender, CoreWebView2WebResourceResponseReceivedEventArgs args)
+        {
+            if (!Uri.TryCreate(args.Request.Uri, UriKind.Absolute, out var uri) ||
+                !IsMediaPath(uri.AbsolutePath)) return;
+            if (mediaResponses.Count == 128) mediaResponses.Dequeue();
+            mediaResponses.Enqueue((HashAddress(uri), args.Response.StatusCode, args.Request.Headers.Contains("Range")));
+        }
+        IEnumerable<TransferCandidate> DescribeCandidates(MediaTrack? track)
+        {
+            foreach (var candidate in track?.Urls.Take(16) ?? [])
+            {
+                if (!Uri.TryCreate(candidate.Url, UriKind.Absolute, out var uri)) continue;
+                var hash = HashAddress(uri);
+                var seen = mediaResponses.LastOrDefault(response => response.AddressHash == hash);
+                yield return new(track!.Type.ToString(), uri.Scheme == "https", uri.IsDefaultPort,
+                    seen.Status == 0 ? null : seen.Status, seen.Status == 0 ? null : seen.RangeRequested);
+            }
+        }
         void OnNavigation(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
         {
             if (report.NativeNavigations.Count == 24) report.NativeNavigations.RemoveAt(0);
             report.NativeNavigations.Add(new(args.NavigationId, SafeRoute(sender.Source), SafeRoute(args.Uri),
-                args.IsUserInitiated, args.IsRedirected, args.Cancel));
+                args.IsUserInitiated, args.IsRedirected, args.Cancel, args.NavigationKind.ToString()));
+        }
+        void OnNavigationCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
+        {
+            if (report.NativeCompletions.Count == 24) report.NativeCompletions.RemoveAt(0);
+            report.NativeCompletions.Add(new(args.NavigationId, args.IsSuccess, args.WebErrorStatus.ToString(), SafeRoute(sender.Source)));
         }
         try
         {
@@ -171,7 +195,12 @@ internal static class BrowserMediaAcceptance
             if (!browser.IsPageBridgeReady) throw new AcceptanceFailure("WEBVIEW_BRIDGE_NOT_READY", blocked: true);
 
             tracedView = browser.AcceptanceWebView;
-            if (tracedView is not null) tracedView.NavigationStarting += OnNavigation;
+            if (tracedView is not null)
+            {
+                tracedView.NavigationStarting += OnNavigation;
+                tracedView.NavigationCompleted += OnNavigationCompleted;
+                tracedView.WebResourceResponseReceived += OnMediaResponse;
+            }
             browser.NavigateAddress(uri.ToString());
             Record(report, clock, "AddressBarNavigation", browser.AcceptanceSnapshot);
             var readyMedia = await WaitForReadyPlaybackAsync(browser, uri, report, clock, "Initial", TimeSpan.FromSeconds(75));
@@ -250,7 +279,9 @@ internal static class BrowserMediaAcceptance
             // FFprobe expectations must describe the actual card being enqueued,
             // including after an optional second-video/part switch.
             report.Media = SafeMedia(readyMedia);
-            browser.SelectLowestAcceptanceQuality();
+            var selectedVideo = browser.SelectLowestAcceptanceQuality();
+            report.TransferCandidates = DescribeCandidates(selectedVideo)
+                .Concat(DescribeCandidates(readyMedia.AudioTrack)).ToArray();
             downloadId = await browser.EnqueueCurrentMediaAsync();
             if (downloadId is null) throw new AcceptanceFailure("MEDIA_UI_ENQUEUE_REJECTED");
             var downloadDeadline = Deadline(clock, TimeSpan.FromMinutes(4));
@@ -303,7 +334,12 @@ internal static class BrowserMediaAcceptance
         }
         finally
         {
-            if (tracedView is not null) tracedView.NavigationStarting -= OnNavigation;
+            if (tracedView is not null)
+            {
+                tracedView.NavigationStarting -= OnNavigation;
+                tracedView.NavigationCompleted -= OnNavigationCompleted;
+                tracedView.WebResourceResponseReceived -= OnMediaResponse;
+            }
             report.FinalDetection = SafeSnapshot(browser.AcceptanceSnapshot, browser.IsMediaCardReady);
             if (downloadId is Guid id)
             {
@@ -474,6 +510,13 @@ internal static class BrowserMediaAcceptance
         return new UriBuilder(uri) { Query = "p=" + GetPageNumber(uri), Fragment = string.Empty }.Uri;
     }
 
+    private static bool IsMediaPath(string path) =>
+        path.EndsWith(".m4s", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) ||
+        path.EndsWith(".flv", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase);
+
+    private static string HashAddress(Uri uri) =>
+        Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(uri.AbsoluteUri)));
+
     private static ObservedRoute? SafeRoute(string url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var uri) && IsTrustedVideoOrigin(uri)
             ? new(ClassifyPath(uri.AbsolutePath), PublicVideoRoute(uri.AbsolutePath), GetPageNumber(uri)) : null;
@@ -537,6 +580,7 @@ internal static class BrowserMediaAcceptance
         public string? SupplementalPagePath { get; set; }
         public MultipartEvidence? Multipart { get; set; }
         public List<NativeNavigation> NativeNavigations { get; } = [];
+        public List<NativeCompletion> NativeCompletions { get; } = [];
         public List<AcceptanceEvent> Events { get; } = [];
         public List<NavigationEvidence> NavigationChecks { get; } = [];
         public List<double> UiProbeDelayOverrunsMs { get; } = [];
@@ -544,6 +588,7 @@ internal static class BrowserMediaAcceptance
         public double ElapsedMs { get; set; }
         public double AppCpuMs { get; set; }
         public long AppPeakWorkingSetBytes { get; set; }
+        public TransferCandidate[]? TransferCandidates { get; set; }
         public DownloadEvidence? Download { get; set; }
         public long? OutputBytes { get; set; }
         public string? OutputSha256 { get; set; }
@@ -552,9 +597,11 @@ internal static class BrowserMediaAcceptance
         public string? JsonField { get; set; }
     }
 
+    private sealed record TransferCandidate(string TrackType, bool Https, bool DefaultPort, int? BrowserStatus, bool? BrowserRequestedRange);
     private sealed record DownloadEvidence(string State, string? FailedDuring, long DownloadedBytes, long? TotalBytes, string? ErrorCode);
     private sealed record ObservedRoute(string Kind, string? VideoId, int Page);
-    private sealed record NativeNavigation(ulong Id, ObservedRoute? SourceRoute, ObservedRoute? TargetRoute, bool UserInitiated, bool Redirected, bool Cancelled);
+    private sealed record NativeNavigation(ulong Id, ObservedRoute? SourceRoute, ObservedRoute? TargetRoute, bool UserInitiated, bool Redirected, bool Cancelled, string Kind);
+    private sealed record NativeCompletion(ulong Id, bool Succeeded, string Status, ObservedRoute? Source);
 
     private sealed record FailedPhaseEvidence(string Phase, long? AfterGeneration, long? Generation, bool BridgeReady,
         int VerificationProbes, int MatchingVideoSamples, bool? OnRequestedPage, bool? HasVideo, string? DocumentState,

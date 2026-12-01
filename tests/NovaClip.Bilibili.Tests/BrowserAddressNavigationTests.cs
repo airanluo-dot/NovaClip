@@ -118,6 +118,55 @@ public sealed class BrowserAddressNavigationTests
         Assert.Null(requests.Current);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HomeSuccessOnTheDepartingVideoCannotReleaseTheAddressToItsLanguageRewrite(bool reportedReload)
+    {
+        var requests = new BrowserAddressNavigation();
+        var home = new Uri("https://www.bilibili.com/");
+        var english = new Uri("https://www.bilibili.com/en/video/BV17x411w7KC/");
+        var intent = requests.Request(Primary.AbsoluteUri, home);
+        Assert.Same(intent, requests.TakeForDispatch());
+        Assert.False(requests.RejectSupersededStart(14, home));
+
+        Assert.False(BrowserPageContextGate.AcceptsSource(Primary, home));
+        Assert.True(intent.TakeUncommittedRetry(14, Primary.AbsoluteUri, home));
+        Assert.False(requests.RejectSupersededStart(15, english));
+        Assert.True(intent.SuppressCompetingStart(15, Primary.AbsoluteUri, english, true, false,
+            newDocument: !reportedReload, reload: reportedReload));
+        Assert.False(intent.SuppressCompetingStart(15, Primary.AbsoluteUri, Primary, false, false,
+            newDocument: false, reload: true));
+        Assert.False(intent.SuppressCompetingStart(15, Primary.AbsoluteUri, english, true, false,
+            newDocument: false, reload: false)); // Back/Forward
+
+        requests.ScheduleRetry(intent);
+        Assert.Same(intent, requests.TakeForDispatch());
+        Assert.False(requests.RejectSupersededStart(16, home));
+        Assert.False(intent.TakeUncommittedRetry(16, Primary.AbsoluteUri, home));
+        Assert.False(intent.TakeRetry());
+    }
+
+    [Fact]
+    public void ValidLandingAndTheNativeRedirectTargetNeverRetryTheOriginalAddress()
+    {
+        var home = new Uri("https://www.bilibili.com/");
+        var intent = new BrowserNavigationIntent(Primary.AbsoluteUri, home);
+        Assert.True(intent.OwnsStart(14, home));
+        Assert.False(intent.TakeUncommittedRetry(13, Primary.AbsoluteUri, home));
+        Assert.False(intent.TakeUncommittedRetry(14, home.AbsoluteUri, home));
+        Assert.False(intent.TakeUncommittedRetry(14, "https://www.bilibili.com/en/", home));
+        Assert.False(intent.TakeUncommittedRetry(14, SecondPart.AbsoluteUri, home));
+        Assert.False(intent.TakeUncommittedRetry(14, Primary.AbsoluteUri, null));
+        var alias = new Uri("https://www.bilibili.com/en/video/BV17x411w7KC/");
+        Assert.True(intent.OwnsStart(14, alias));
+        Assert.False(intent.TakeUncommittedRetry(14, alias.AbsoluteUri, alias));
+
+        var sameVideo = new BrowserNavigationIntent(Primary.AbsoluteUri, alias);
+        Assert.True(sameVideo.OwnsStart(16, alias));
+        Assert.False(sameVideo.TakeUncommittedRetry(16, Primary.AbsoluteUri, alias));
+    }
+
     [Fact]
     public void SameDocumentSourceCanAcknowledgeAHostNavigationWithoutAStartingEvent()
     {

@@ -463,10 +463,13 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         request.Headers.Accept.TryParseAdd("*/*");
         request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
         if (headers is null) return;
-        if (!string.IsNullOrWhiteSpace(headers.Referer) && TryCreateHttpUri(headers.Referer, out var referer)) request.Headers.Referrer = referer;
-        if (!string.IsNullOrWhiteSpace(headers.Origin) && headers.Origin.Length <= 4_096 && !ContainsHeaderInjection(headers.Origin) && TryCreateHttpUri(headers.Origin, out _)) request.Headers.TryAddWithoutValidation("Origin", headers.Origin);
+        if (!string.IsNullOrWhiteSpace(headers.Referer) && TryCreateHttpUri(headers.Referer, out var referer)) request.Headers.Referrer = MediaReferrerPolicy.ForDestination(referer, request.RequestUri!);
+        if (!string.IsNullOrWhiteSpace(headers.Origin) && headers.Origin.Length <= 4_096 && !ContainsHeaderInjection(headers.Origin) && TryCreateHttpUri(headers.Origin, out var origin))
+            request.Headers.TryAddWithoutValidation("Origin", origin.GetLeftPart(UriPartial.Authority));
         if (!string.IsNullOrWhiteSpace(headers.UserAgent) && headers.UserAgent.Length <= 4_096 && !ContainsHeaderInjection(headers.UserAgent)) request.Headers.UserAgent.TryParseAdd(headers.UserAgent);
-        if (!string.IsNullOrWhiteSpace(headers.Cookie) && headers.Cookie.Length <= 64_000 && !ContainsHeaderInjection(headers.Cookie) && request.RequestUri is { Scheme: "https" } uri && IsTrustedMediaHost(uri.Host)) request.Headers.TryAddWithoutValidation("Cookie", headers.Cookie);
+        var cookie = headers.GetCookie(request.RequestUri!);
+        if (!string.IsNullOrWhiteSpace(cookie) && cookie.Length <= 64_000 && !ContainsHeaderInjection(cookie))
+            request.Headers.TryAddWithoutValidation("Cookie", cookie);
     }
 
     private static bool IsTransient(Exception exception) => exception switch
@@ -504,17 +507,6 @@ public sealed class HttpRangeDownloader : IDownloadEngine
     }
 
     private static bool ContainsHeaderInjection(string value) => value.IndexOfAny(['\r', '\n']) >= 0;
-
-    private static bool IsTrustedMediaHost(string host)
-    {
-        var normalized = host.TrimEnd('.');
-        return normalized.Equals("bilibili.com", StringComparison.OrdinalIgnoreCase) ||
-            normalized.EndsWith(".bilibili.com", StringComparison.OrdinalIgnoreCase) ||
-            normalized.Equals("b23.tv", StringComparison.OrdinalIgnoreCase) ||
-            normalized.EndsWith(".bilivideo.com", StringComparison.OrdinalIgnoreCase) ||
-            normalized.EndsWith(".bilivideo.cn", StringComparison.OrdinalIgnoreCase) ||
-            normalized.EndsWith(".biliapi.com", StringComparison.OrdinalIgnoreCase);
-    }
 
     private static void ValidateRequest(DownloadRequest request)
     {

@@ -242,7 +242,8 @@ public sealed partial class BrowserPage : Page, IDisposable
         if (_addresses.Current is { } intent && intent.NavigationId != args.NavigationId)
         {
             if (intent.SuppressCompetingStart(args.NavigationId, sender.Source, uri, args.IsUserInitiated,
-                    args.IsRedirected, args.NavigationKind == CoreWebView2NavigationKind.NewDocument))
+                    args.IsRedirected, args.NavigationKind == CoreWebView2NavigationKind.NewDocument,
+                    args.NavigationKind == CoreWebView2NavigationKind.Reload))
             {
                 args.Cancel = true;
                 StartupDiagnostics.Info("Browser.OutgoingVideoNavigationSuppressed");
@@ -266,15 +267,20 @@ public sealed partial class BrowserPage : Page, IDisposable
     {
         if (_closed || _addresses.IsSupersededCompletion(args.NavigationId) || args.NavigationId != _activeNavigationId ||
             (_addresses.Current is { } pending && pending.NavigationId != args.NavigationId)) return;
-        _navigationTargetUri = null;
         if (_addresses.Current is { } intent)
         {
+            if (args.IsSuccess && intent.TakeUncommittedRetry(args.NavigationId, sender.Source, _navigationTargetUri))
+            {
+                QueueAddressRetry(sender, intent);
+                return;
+            }
             if (!args.IsSuccess && args.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled &&
                 intent.ObserveInterruption(args.NavigationId, sender.Source))
                 RetryInterruptedNavigation(sender, intent);
             else
                 _addresses.FinishCurrent();
         }
+        _navigationTargetUri = null;
         SetLoading(false);
         if (args.IsSuccess) PersistLastPage(sender.Source);
         SynchronizeCurrentDocument(sender);
@@ -285,6 +291,11 @@ public sealed partial class BrowserPage : Page, IDisposable
     private void RetryInterruptedNavigation(CoreWebView2 core, BrowserNavigationIntent intent)
     {
         if (!intent.TakeRetry()) return;
+        QueueAddressRetry(core, intent);
+    }
+
+    private void QueueAddressRetry(CoreWebView2 core, BrowserNavigationIntent intent)
+    {
         DispatcherQueue.TryEnqueue(() =>
         {
             if (_closed || !ReferenceEquals(_addresses.Current, intent)) return;
@@ -613,7 +624,8 @@ public sealed partial class BrowserPage : Page, IDisposable
 
             var title = AppServices.FileNames.Sanitize(media.Title, "Bilibili");
             var extension = video is null && audio is not null ? ".m4a" : ".mp4";
-            var requestHeaders = await BrowserMediaRequestHeadersFactory.CreateAsync(BrowserWebView.CoreWebView2, media.PageUrl);
+            var requestHeaders = await BrowserMediaRequestHeadersFactory.CreateAsync(BrowserWebView.CoreWebView2, media.PageUrl,
+                video, audio, media.LegacySegments);
             // Cookie/UA collection awaits WebView. A switch during that await must
             // not silently queue the old card with the new page's session context.
             if (_closed || _detector.Snapshot.Page?.NavigationGeneration != snapshot.Page?.NavigationGeneration ||
@@ -965,14 +977,15 @@ public sealed partial class BrowserPage : Page, IDisposable
     internal bool IsPageBridgeReady => _bridgeDocumentId is not null;
     internal bool IsMediaCardReady => AddDownloadButton.IsEnabled && MediaDetails.Visibility == Visibility.Visible &&
         ReferenceEquals(_displayedMedia, _detector.Snapshot.Media);
-    internal void SelectLowestAcceptanceQuality()
+    internal MediaTrack? SelectLowestAcceptanceQuality()
     {
-        if (_detector.Snapshot.Media is not MediaDescriptor media) return;
+        if (_detector.Snapshot.Media is not MediaDescriptor media) return null;
         var tracks = media.Tracks.Where(track => track.Type == TrackType.Video).ToList();
-        if (tracks.Count == 0) return;
+        if (tracks.Count == 0) return null;
         var lowest = tracks.OrderBy(track => track.QualityId ?? 0)
             .ThenBy(track => track.Size ?? long.MaxValue).First();
         QualityCombo.SelectedIndex = tracks.IndexOf(lowest);
+        return lowest;
     }
     internal Task<string> ExecuteAcceptanceScriptAsync(string script) =>
         BrowserWebView.CoreWebView2 is { } core ? core.ExecuteScriptAsync(script).AsTask() : Task.FromResult("null");

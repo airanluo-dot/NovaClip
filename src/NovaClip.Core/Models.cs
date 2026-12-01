@@ -61,8 +61,18 @@ public sealed record MediaRequestHeaders(
     string? Referer = null,
     string? Origin = null,
     string? UserAgent = null,
-    string? Cookie = null,
-    string? RefreshUrl = null);
+    [property: System.Text.Json.Serialization.JsonIgnore] string? Cookie = null,
+    string? RefreshUrl = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyDictionary<string, string>? CookiesByTarget { get; init; }
+
+    public string? GetCookie(Uri target)
+    {
+        if (MediaCookieScope.ForTarget(target) is not { } scope) return null;
+        return CookiesByTarget is null ? Cookie : CookiesByTarget.GetValueOrDefault(scope);
+    }
+}
 
 public sealed record QualityOption(
     int Id,

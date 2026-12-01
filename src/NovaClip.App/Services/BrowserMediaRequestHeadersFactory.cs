@@ -9,7 +9,8 @@ internal static class BrowserMediaRequestHeadersFactory
 {
     private const int MaxCookieHeaderCharacters = 64_000;
 
-    public static async Task<MediaRequestHeaders?> CreateAsync(CoreWebView2? core, string pageUrl)
+    public static async Task<MediaRequestHeaders?> CreateAsync(CoreWebView2? core, string pageUrl,
+        MediaTrack? video, MediaTrack? audio, IReadOnlyList<LegacyMediaSegment> segments)
     {
         if (!Uri.TryCreate(pageUrl, UriKind.Absolute, out var pageUri))
         {
@@ -24,39 +25,35 @@ internal static class BrowserMediaRequestHeadersFactory
                 RefreshUrl: pageUri.ToString());
         }
 
-        string? cookieHeader = null;
-        try
+        var cookiesByTarget = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var scope in BrowserMediaCookieTargets.GetScopes(video, audio, segments))
         {
-            var cookies = await core.CookieManager.GetCookiesAsync(pageUri.ToString());
-            var builder = new StringBuilder();
-            foreach (var cookie in cookies)
+            try
             {
-                if (string.IsNullOrWhiteSpace(cookie.Name) ||
-                    cookie.Name.IndexOfAny(['\r', '\n', ';', '=']) >= 0 ||
-                    cookie.Value.IndexOfAny(['\r', '\n', ';']) >= 0)
+                var cookies = await core.CookieManager.GetCookiesAsync(scope);
+                var sameSite = MediaCookieScope.IsSameSite(pageUri, new Uri(scope));
+                var builder = new StringBuilder();
+                foreach (var cookie in cookies)
                 {
-                    continue;
+                    // This is a subresource request. Lax/Strict cookies do not travel cross-site.
+                    if (!sameSite && (cookie.SameSite != CoreWebView2CookieSameSiteKind.None || !cookie.IsSecure))
+                        continue;
+                    if (string.IsNullOrWhiteSpace(cookie.Name) ||
+                        cookie.Name.IndexOfAny(['\r', '\n', ';', '=']) >= 0 ||
+                        cookie.Value.IndexOfAny(['\r', '\n', ';']) >= 0)
+                        continue;
+                    var separatorLength = builder.Length == 0 ? 0 : 2;
+                    if (builder.Length + separatorLength + cookie.Name.Length + 1 + cookie.Value.Length > MaxCookieHeaderCharacters)
+                        break;
+                    if (builder.Length > 0) builder.Append("; ");
+                    builder.Append(cookie.Name).Append('=').Append(cookie.Value);
                 }
-
-                var separatorLength = builder.Length == 0 ? 0 : 2;
-                if (builder.Length + separatorLength + cookie.Name.Length + 1 + cookie.Value.Length > MaxCookieHeaderCharacters)
-                {
-                    break;
-                }
-
-                if (builder.Length > 0)
-                {
-                    builder.Append("; ");
-                }
-
-                builder.Append(cookie.Name).Append('=').Append(cookie.Value);
+                if (builder.Length > 0) cookiesByTarget.Add(scope, builder.ToString());
             }
-
-            cookieHeader = builder.Length == 0 ? null : builder.ToString();
-        }
-        catch (Exception exception)
-        {
-            StartupDiagnostics.Warning("Could not read WebView2 cookies for the media request.", exception);
+            catch (Exception)
+            {
+                StartupDiagnostics.Warning("Could not read WebView2 cookies for a media target.");
+            }
         }
 
         string? userAgent = null;
@@ -73,8 +70,7 @@ internal static class BrowserMediaRequestHeadersFactory
         return new MediaRequestHeaders(
             pageUri.ToString(),
             pageUri.GetLeftPart(UriPartial.Authority),
-            userAgent,
-            cookieHeader,
-            pageUri.ToString());
+            UserAgent: userAgent,
+            RefreshUrl: pageUri.ToString()) { CookiesByTarget = cookiesByTarget };
     }
 }

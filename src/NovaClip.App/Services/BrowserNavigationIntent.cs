@@ -35,7 +35,7 @@ internal sealed class BrowserNavigationIntent(string? source, Uri target, Uri? p
             // user gesture. Both paths above are already verified public routes.
             var from = origin.Segments[1];
             var to = destination.Segments[1];
-            if (!NavigationId.HasValue || from == to || from == "s/" || to == "s/") return false;
+            if ((!NavigationId.HasValue && !_retried) || from == to || from == "s/" || to == "s/") return false;
         }
         // A cancellation without a competing start restores the original page.
         // Only associate an immediately following callback with that cancellation.
@@ -45,8 +45,20 @@ internal sealed class BrowserNavigationIntent(string? source, Uri target, Uri? p
     }
 
     public bool SuppressCompetingStart(ulong id, string? source, Uri destination, bool userInitiated,
-        bool redirected, bool newDocument) =>
-        id != NavigationId && !redirected && newDocument && SuppressOutgoing(source, destination, userInitiated);
+        bool redirected, bool newDocument, bool reload = false) =>
+        id != NavigationId && !redirected && (newDocument || reload) &&
+        SuppressOutgoing(source, destination, userInitiated || reload);
+
+    // A native completion can succeed while the outgoing document is still
+    // current. The last target for this ID includes any server redirects.
+    public bool TakeUncommittedRetry(ulong id, string? source, Uri? nativeTarget)
+    {
+        if (NavigationId != id || _retried || nativeTarget is null ||
+            !Uri.TryCreate(source, UriKind.Absolute, out var actual) || !IsDepartingVideo(actual) ||
+            SameVideoPart(actual, Target) || SameVideoPart(actual, nativeTarget)) return false;
+        BeginRetry();
+        return true;
+    }
 
     public bool ObserveInterruption(ulong id, string? survivingSource)
     {
@@ -60,11 +72,16 @@ internal sealed class BrowserNavigationIntent(string? source, Uri target, Uri? p
     public bool TakeRetry()
     {
         if (!_cancelledAt.HasValue || !_suppressed || _retried) return false;
+        BeginRetry();
+        return true;
+    }
+
+    private void BeginRetry()
+    {
         _retried = true;
         _suppressed = false;
         _cancelledAt = null;
         NavigationId = null;
-        return true;
     }
 
     public void NoteSupersededStart() => _suppressed = true;

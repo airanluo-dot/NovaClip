@@ -20,7 +20,6 @@ public sealed class MediaRedirectHandler : DelegatingHandler
     {
         var current = request;
         HttpRequestMessage? ownedRequest = null;
-        var credentialsStripped = false;
         var redirectCount = 0;
         try
         {
@@ -47,9 +46,7 @@ public sealed class MediaRedirectHandler : DelegatingHandler
                         string.IsNullOrWhiteSpace(destination.Host) || !string.IsNullOrEmpty(destination.UserInfo))
                         throw new HttpRequestException(HttpRequestError.InvalidResponse, "The media redirect destination is invalid.");
 
-                    credentialsStripped |= !SameAuthority(source, destination) ||
-                        source.Scheme == "https" && destination.Scheme == "http";
-                    var next = CloneRequest(current, destination, credentialsStripped);
+                    var next = CloneRequest(current, destination);
                     var previous = ownedRequest;
                     ownedRequest = next;
                     current = next;
@@ -70,7 +67,7 @@ public sealed class MediaRedirectHandler : DelegatingHandler
         }
     }
 
-    private static HttpRequestMessage CloneRequest(HttpRequestMessage source, Uri destination, bool stripCredentials)
+    private static HttpRequestMessage CloneRequest(HttpRequestMessage source, Uri destination)
     {
         var clone = new HttpRequestMessage(source.Method, destination)
         {
@@ -79,13 +76,21 @@ public sealed class MediaRedirectHandler : DelegatingHandler
         };
         try
         {
+            var previousUri = source.RequestUri!;
+            var sameOrigin = MediaReferrerPolicy.IsSameOrigin(previousUri, destination);
+            // The browser selected cookies for the previous path. Their Path attributes
+            // are unavailable in the Cookie header, so a new path needs its own lookup.
+            var sameCookieScope = sameOrigin && previousUri.AbsolutePath == destination.AbsolutePath;
             foreach (var header in source.Headers)
             {
                 if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
-                    stripCredentials && (header.Key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) ||
-                                         header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase))) continue;
+                    header.Key.Equals("Referer", StringComparison.OrdinalIgnoreCase) ||
+                    (!sameCookieScope && header.Key.Equals("Cookie", StringComparison.OrdinalIgnoreCase)) ||
+                    (!sameOrigin && header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase))) continue;
                 clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
             }
+            if (previousUri.Scheme != "https" || destination.Scheme != "http")
+                clone.Headers.Referrer = MediaReferrerPolicy.ForDestination(source.Headers.Referrer, destination);
             foreach (var option in source.Options)
                 clone.Options.Set(new HttpRequestOptionsKey<object?>(option.Key), option.Value);
             return clone;
@@ -96,9 +101,6 @@ public sealed class MediaRedirectHandler : DelegatingHandler
             throw;
         }
     }
-
-    private static bool SameAuthority(Uri source, Uri destination) =>
-        source.IdnHost.Equals(destination.IdnHost, StringComparison.OrdinalIgnoreCase) && source.Port == destination.Port;
 
     private static bool IsRedirect(HttpStatusCode statusCode) =>
         statusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther or
