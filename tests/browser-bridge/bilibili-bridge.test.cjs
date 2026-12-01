@@ -529,7 +529,7 @@ test("cached script metadata is retired when a different video owns the page", a
 test("known public share and locale routes retain the requested video's exact part", () => {
   const bvid = "BV17x411w7KC";
   const metadata = state(bvid, [{ page: 1, cid: 101 }, { page: 2, cid: 102 }]);
-  for (const prefix of ["s", "en", "en-US", "zh-CN", "zh-TW"]) {
+  for (const prefix of ["s", "en", "en-US", "zh-CN", "zh-TW", "zh-Hans", "zh-Hant"]) {
     const url = `https://www.bilibili.com/${prefix}/video/${bvid}/?p=2`;
     const h = harness({ url, state: metadata, playinfo: playback(102) });
     assert.equal(h.context()?.url, url);

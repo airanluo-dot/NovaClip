@@ -26,7 +26,8 @@ internal static class BrowserAcceptanceVideoRoute
             source.AbsolutePath != documentPath || !Uri.TryCreate(page.PageUrl, UriKind.Absolute, out var detected) ||
             !BilibiliMediaIdentity.IsSamePage(source, detected)) return false;
         return documentPath is "/" or "/en" or "/en/" or "/en-US" or "/en-US/" or
-            "/zh-CN" or "/zh-CN/" or "/zh-TW" or "/zh-TW/";
+            "/zh-CN" or "/zh-CN/" or "/zh-TW" or "/zh-TW/" or
+            "/zh-Hans" or "/zh-Hans/" or "/zh-Hant" or "/zh-Hant/";
     }
 
     internal static bool MatchesRequestedMedia(PageIdentity? page, MediaDescriptor media, Uri requested)

@@ -4,7 +4,7 @@ namespace NovaClip.App;
 
 internal static partial class BrowserPublicVideoRoute
 {
-    [GeneratedRegex(@"^/(?:(?:s|en|en-US|zh-CN|zh-TW)/)?video/((?i:BV)[0-9A-Za-z]{10}|(?i:av)[0-9]{1,19})/?\z", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^/(?:(?:s|en|en-US|zh-CN|zh-TW|zh-Hans|zh-Hant)/)?video/((?i:BV)[0-9A-Za-z]{10}|(?i:av)[0-9]{1,19})/?\z", RegexOptions.CultureInvariant)]
     private static partial Regex VideoPath();
 
     internal static string? PublicVideoRoute(string path) =>

@@ -24,6 +24,8 @@ public sealed class BrowserAcceptanceVideoRouteTests
     [InlineData("/en-US")]
     [InlineData("/zh-CN")]
     [InlineData("/zh-TW")]
+    [InlineData("/zh-Hans")]
+    [InlineData("/zh-Hant")]
     public void RecognizesOnlyTheCurrentDocumentAndMatchingMediaOnPublicRoutes(string prefix)
     {
         var path = prefix + Standard;
@@ -71,6 +73,7 @@ public sealed class BrowserAcceptanceVideoRouteTests
     [InlineData("/", true)]
     [InlineData("/en/", true)]
     [InlineData("/zh-CN", true)]
+    [InlineData("/zh-Hans/", true)]
     [InlineData("/error", false)]
     [InlineData("/en/video/BV17x411w7KC/", false)]
     public void RecognizesOnlyTheCommittedStandardOrLocalizedHome(string path, bool expected)

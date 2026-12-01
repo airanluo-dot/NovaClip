@@ -55,7 +55,7 @@ internal static class BrowserMediaAcceptance
     private const string MultipartEvidenceScript = """
         (() => {
           if (location.origin !== "https://www.bilibili.com") return null;
-          const route = location.pathname.match(/^\/(?:(?:s|en|en-US|zh-CN|zh-TW)\/)?video\/([Bb][Vv][0-9A-Za-z]{10}|[Aa][Vv][0-9]{1,19})\/?$/);
+          const route = location.pathname.match(/^\/(?:(?:s|en|en-US|zh-CN|zh-TW|zh-Hans|zh-Hant)\/)?video\/([Bb][Vv][0-9A-Za-z]{10}|[Aa][Vv][0-9]{1,19})\/?$/);
           if (!route || Number(new URL(location.href).searchParams.get("p") || 1) !== 1) return null;
           const id = route[1], isBv = /^bv/i.test(id);
           const integerText = value => {
@@ -531,7 +531,7 @@ internal static class BrowserMediaAcceptance
             System.Text.RegularExpressions.Regex.IsMatch(segments[0], "^[a-zA-Z]{1,8}(-[a-zA-Z]{2,4})?$"))
             return segments[0] + "/video/video-id";
         return string.Join("/", segments.Take(5).Select(segment =>
-            segment is "s" or "en" or "en-US" or "zh-CN" or "zh-TW" or "video" or "list" or "medialist" or "festival" or "blackboard" or "bangumi" or "play" or "index.html" or "watchlater" or "cheese"
+            segment is "s" or "en" or "en-US" or "zh-CN" or "zh-TW" or "zh-Hans" or "zh-Hant" or "video" or "list" or "medialist" or "festival" or "blackboard" or "bangumi" or "play" or "index.html" or "watchlater" or "cheese"
                 ? segment : PublicVideoRoute("/video/" + segment) is not null ? "video-id" : "other"));
     }
 
