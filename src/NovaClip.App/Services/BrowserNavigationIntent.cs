@@ -61,16 +61,7 @@ internal sealed class BrowserNavigationIntent(string? source, Uri target, Uri? p
         (_outgoing is not null && SameVideoPart(_outgoing, uri)) ||
         (previousTarget is not null && SameVideoPart(previousTarget, uri));
 
-    private static bool SameVideoPart(Uri left, Uri right)
-    {
-        if (!IsTrustedVideoOrigin(left) || !IsTrustedVideoOrigin(right) ||
-            GetPageNumber(left) != GetPageNumber(right)) return false;
-        var first = PublicVideoRoute(left.AbsolutePath);
-        var second = PublicVideoRoute(right.AbsolutePath);
-        return first is not null && second is not null &&
-            (SameBvid(first, second) ||
-             (first.StartsWith("av", StringComparison.OrdinalIgnoreCase) && first.Equals(second, StringComparison.OrdinalIgnoreCase)));
-    }
+
 }
 
 // Issue only the latest address queued on this dispatcher turn. Before sending

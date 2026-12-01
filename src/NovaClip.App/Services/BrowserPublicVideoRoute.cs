@@ -24,6 +24,17 @@ internal static partial class BrowserPublicVideoRoute
         return 1;
     }
 
+    internal static bool SameVideoPart(Uri left, Uri right)
+    {
+        if (!IsTrustedVideoOrigin(left) || !IsTrustedVideoOrigin(right) ||
+            GetPageNumber(left) != GetPageNumber(right)) return false;
+        var first = PublicVideoRoute(left.AbsolutePath);
+        var second = PublicVideoRoute(right.AbsolutePath);
+        return first is not null && second is not null &&
+            (SameBvid(first, second) ||
+             (first.StartsWith("av", StringComparison.OrdinalIgnoreCase) && first.Equals(second, StringComparison.OrdinalIgnoreCase)));
+    }
+
     internal static bool IsTrustedVideoOrigin(Uri uri) => uri.IsAbsoluteUri && uri.Scheme == Uri.UriSchemeHttps &&
         uri.Host == "www.bilibili.com" && uri.IsDefaultPort && string.IsNullOrEmpty(uri.UserInfo);
 }

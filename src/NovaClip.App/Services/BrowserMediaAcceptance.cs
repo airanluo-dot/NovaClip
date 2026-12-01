@@ -4,7 +4,6 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Web.WebView2.Core;
 using NovaClip.App.Pages;
-using NovaClip.Bilibili;
 using NovaClip.Contracts;
 using NovaClip.Core;
 using static NovaClip.App.BrowserAcceptanceVideoRoute;
@@ -336,7 +335,7 @@ internal static class BrowserMediaAcceptance
         void OnStarting(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
         {
             if (!args.Cancel && Uri.TryCreate(args.Uri, UriKind.Absolute, out var actual) &&
-                BilibiliMediaIdentity.IsSamePage(actual, target)) started.TrySetResult();
+                SameVideoPart(actual, target)) started.TrySetResult();
         }
         core.NavigationStarting += OnStarting;
         try

@@ -84,6 +84,16 @@ public sealed class BrowserAcceptanceVideoRouteTests
     }
 
     [Fact]
+    public void IntermediateNavigationMayStartAtTheLanguageRouteForTheSameVideoPart()
+    {
+        var english = new Uri(Origin + "/en" + Standard + "?p=2");
+        Assert.True(BrowserPublicVideoRoute.SameVideoPart(Requested, english));
+        Assert.False(BrowserPublicVideoRoute.SameVideoPart(Requested, new Uri(Origin + "/en" + Standard + "?p=1")));
+        Assert.False(BrowserPublicVideoRoute.SameVideoPart(Requested, new Uri("https://example.org" + Standard + "?p=2")));
+        Assert.False(BrowserPublicVideoRoute.SameVideoPart(Requested, new Uri(Origin + "/en/video/BV1wD4y1o7AS/?p=2")));
+    }
+
+    [Fact]
     public void AvRedirectRequiresTheRequestedAidAndTheCurrentBvid()
     {
         var av = new Uri(Origin + "/video/av170001/?p=2");
