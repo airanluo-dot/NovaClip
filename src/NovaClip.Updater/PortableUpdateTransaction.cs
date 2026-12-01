@@ -40,19 +40,19 @@ internal sealed class PortableUpdateTransaction
     public static PortableUpdateTransaction Begin(string source, string target)
     {
         source = Path.GetFullPath(source);
-        target = Path.GetFullPath(target);
-        RecoverPending(target);
+        target = Path.TrimEndingDirectorySeparator(Path.GetFullPath(target));
         ValidateTarget(target);
+        var stateRoot = Path.Combine(target, ".novaclip-update");
+        var parent = Path.GetDirectoryName(target);
+        // Older versions chose the parent or target depending on a trailing separator.
+        if (parent is not null) RecoverPending(target, Path.Combine(parent, ".novaclip-update"));
+        RecoverPending(target, stateRoot);
 
         var manifestPath = Path.Combine(source, ManifestName);
         var manifest = PackageManifest.Load(manifestPath);
-        manifest.Validate();
         ValidateSource(source, manifest);
 
-        var stateRoot = Path.Combine(Path.GetDirectoryName(target)!, ".novaclip-update");
-        Directory.CreateDirectory(stateRoot);
         var backupRoot = Path.Combine(stateRoot, "backup-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(backupRoot);
         var journalPath = Path.Combine(stateRoot, "transaction-" + Guid.NewGuid().ToString("N") + ".json");
 
         var oldManifest = PackageManifest.TryLoad(Path.Combine(target, ManifestName));
@@ -67,9 +67,9 @@ internal sealed class PortableUpdateTransaction
         foreach (var path in touched)
         {
             var resolved = ResolveSafe(target, path);
-            if (File.Exists(resolved) && HasReparsePoint(resolved))
+            if (Directory.Exists(resolved) || (File.Exists(resolved) && HasReparsePoint(resolved)))
             {
-                throw new InvalidDataException("The target installation contains a reparse-point file.");
+                throw new InvalidDataException("An update file conflicts with a directory or reparse point.");
             }
         }
 
@@ -86,12 +86,13 @@ internal sealed class PortableUpdateTransaction
             BackedUp = []
         };
         var transaction = new PortableUpdateTransaction(source, target, stateRoot, backupRoot, journalPath, journal, manifest);
+        Directory.CreateDirectory(backupRoot);
         WriteJournal(journalPath, journal);
         try
         {
             transaction.BackupExisting();
             transaction.UpdateState("Applying");
-            transaction.ApplyFiles();
+            transaction.ApplyFiles(newPaths);
             transaction.UpdateState("Applied");
             return transaction;
         }
@@ -104,30 +105,21 @@ internal sealed class PortableUpdateTransaction
 
     public void Commit()
     {
-        try
-        {
-            UpdateState("Committed");
-            if (Directory.Exists(_backupRoot)) Directory.Delete(_backupRoot, recursive: true);
-            if (File.Exists(_journalPath)) File.Delete(_journalPath);
-            if (Directory.Exists(_stateRoot) && !Directory.EnumerateFileSystemEntries(_stateRoot).Any()) Directory.Delete(_stateRoot);
-        }
-        catch
-        {
-            // A committed journal is recoverable and cleanup will be retried on the next updater run.
-        }
+        UpdateState("Committed");
+        CleanUp();
     }
 
     public void Rollback()
     {
-        try
+        if (_journal.State is "Committed" or "RolledBack") return;
+        // Backup is read-only with respect to the installation until Applying is journaled.
+        if (_journal.State is "Applying" or "Applied")
         {
             var existing = _journal.Existing.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var backedUp = _journal.BackedUp.ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var relative in _journal.Touched)
             {
                 if (!IsSafeRelativePath(relative) || IsUserDataPath(relative) || existing.Contains(relative)) continue;
                 var path = ResolveSafe(_target, relative);
-                if (Directory.Exists(path)) throw new InvalidDataException("The update path became a directory during rollback.");
                 if (File.Exists(path))
                 {
                     if (HasReparsePoint(path)) throw new InvalidDataException("The update path became a reparse point during rollback.");
@@ -135,21 +127,32 @@ internal sealed class PortableUpdateTransaction
                 }
             }
 
-            foreach (var relative in backedUp)
+            foreach (var relative in _journal.BackedUp)
             {
                 if (!IsSafeRelativePath(relative) || IsUserDataPath(relative)) continue;
                 var backup = ResolveSafe(_backupRoot, relative);
                 var destination = ResolveSafe(_target, relative);
-                if (!File.Exists(backup)) continue;
+                // Older updaters moved the backup into place during recovery.
+                if (!File.Exists(backup) && File.Exists(destination)) continue;
                 EnsureDirectoryFor(_target, relative);
-                ReplaceFile(backup, destination);
+                CopyAtomically(backup, destination);
             }
-            UpdateState("RolledBack");
         }
-        catch
+
+        UpdateState("RolledBack");
+        CleanUp();
+    }
+
+    private void CleanUp()
+    {
+        try
         {
-            // Leave the journal for a later recovery attempt.
+            if (Directory.Exists(_backupRoot)) Directory.Delete(_backupRoot, recursive: true);
+            File.Delete(_journalPath);
+            if (Directory.Exists(_stateRoot) && !Directory.EnumerateFileSystemEntries(_stateRoot).Any()) Directory.Delete(_stateRoot);
         }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private void BackupExisting()
@@ -161,12 +164,13 @@ internal sealed class PortableUpdateTransaction
             if (!File.Exists(source) || HasReparsePoint(source)) throw new InvalidDataException("The target installation contains an unsafe file.");
             EnsureDirectoryFor(_backupRoot, relative);
             File.Copy(source, backup, overwrite: false);
-            _journal.BackedUp = _journal.BackedUp.Append(relative).ToArray();
-            WriteJournal(_journalPath, _journal);
         }
+
+        // Applying publishes the complete backup list before the first installation write.
+        _journal.BackedUp = _journal.Existing;
     }
 
-    private void ApplyFiles()
+    private void ApplyFiles(HashSet<string> newPaths)
     {
         foreach (var entry in _manifest.Files)
         {
@@ -180,7 +184,7 @@ internal sealed class PortableUpdateTransaction
         var targetManifest = ResolveSafe(_target, ManifestName);
         EnsureDirectoryFor(_target, ManifestName);
         CopyAtomically(sourceManifest, targetManifest);
-        foreach (var relative in _journal.Touched.Where(path => !_manifest.Files.Any(file => string.Equals(file.Path, path, StringComparison.OrdinalIgnoreCase)) && !string.Equals(path, ManifestName, StringComparison.OrdinalIgnoreCase)))
+        foreach (var relative in _journal.Touched.Where(path => !newPaths.Contains(path) && !string.Equals(path, ManifestName, StringComparison.OrdinalIgnoreCase)))
         {
             if (IsUserDataPath(relative)) continue;
             var stale = ResolveSafe(_target, relative);
@@ -194,52 +198,44 @@ internal sealed class PortableUpdateTransaction
 
     private void UpdateState(string state)
     {
+        var previous = _journal.State;
         _journal.State = state;
-        WriteJournal(_journalPath, _journal);
+        try { WriteJournal(_journalPath, _journal); }
+        catch
+        {
+            _journal.State = previous;
+            throw;
+        }
     }
 
-    private static void RecoverPending(string target)
+    private static void RecoverPending(string target, string stateRoot)
     {
-        var stateRoot = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(target))!, ".novaclip-update");
         if (!Directory.Exists(stateRoot)) return;
+        if (HasReparsePoint(stateRoot)) throw new InvalidDataException("The update state directory is unsafe.");
         foreach (var journalPath in Directory.EnumerateFiles(stateRoot, "transaction-*.json", SearchOption.TopDirectoryOnly))
         {
+            JournalDocument? journal;
             try
             {
-                var journal = JsonSerializer.Deserialize<JournalDocument>(File.ReadAllText(journalPath), JsonOptions);
-                var expectedStateRoot = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(target))!, ".novaclip-update");
-                if (journal is null ||
-                    journal.Touched is null ||
-                    journal.Existing is null ||
-                    journal.BackedUp is null ||
-                    !string.Equals(Path.GetFullPath(journal.Target), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase) ||
-                    !IsWithin(expectedStateRoot, journal.BackupRoot))
-                {
-                    continue;
-                }
-
-                journal.BackupRoot = Path.GetFullPath(journal.BackupRoot);
-                if (journal.State == "Committed")
-                {
-                    if (Directory.Exists(journal.BackupRoot)) Directory.Delete(journal.BackupRoot, true);
-                    File.Delete(journalPath);
-                    continue;
-                }
-
-                var recovery = new PortableUpdateTransaction(
-                    target,
-                    target,
-                    stateRoot,
-                    journal.BackupRoot,
-                    journalPath,
-                    journal,
-                    new PackageManifest());
-                recovery.Rollback();
+                journal = JsonSerializer.Deserialize<JournalDocument>(File.ReadAllText(journalPath), JsonOptions);
             }
-            catch
+            catch (JsonException) { continue; }
+
+            if (journal is null || journal.Touched is null || journal.Existing is null || journal.BackedUp is null ||
+                string.IsNullOrWhiteSpace(journal.Target) ||
+                !string.Equals(target, Path.TrimEndingDirectorySeparator(journal.Target), StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(journal.BackupRoot) || !Path.IsPathFullyQualified(journal.BackupRoot) ||
+                !string.Equals(Path.GetDirectoryName(journal.BackupRoot), stateRoot, StringComparison.OrdinalIgnoreCase) ||
+                !Path.GetFileName(journal.BackupRoot).StartsWith("backup-", StringComparison.Ordinal) ||
+                journal.State is not ("Preparing" or "Applying" or "Applied" or "Committed" or "RolledBack"))
             {
-                // A malformed journal is not allowed to mutate arbitrary paths.
+                continue;
             }
+
+            var recovery = new PortableUpdateTransaction(
+                target, target, stateRoot, journal.BackupRoot, journalPath, journal, new PackageManifest());
+            if (journal.State is "Committed" or "RolledBack") recovery.CleanUp();
+            else recovery.Rollback();
         }
     }
 
@@ -249,14 +245,6 @@ internal sealed class PortableUpdateTransaction
         {
             throw new InvalidDataException("The target installation directory is missing or unsafe.");
         }
-    }
-
-    private static bool IsWithin(string root, string candidate)
-    {
-        if (string.IsNullOrWhiteSpace(candidate)) return false;
-        var rootFull = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        var candidateFull = Path.GetFullPath(candidate).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        return candidateFull.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase);
     }
 
     private static void ValidateSource(string source, PackageManifest manifest)
@@ -329,7 +317,7 @@ internal sealed class PortableUpdateTransaction
     {
         var directory = Path.GetDirectoryName(ResolveSafe(root, relative));
         if (string.IsNullOrWhiteSpace(directory)) throw new InvalidDataException("The update path has no directory.");
-        var rootFull = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         var current = rootFull;
         var relativeDirectory = Path.GetRelativePath(rootFull, directory);
         if (relativeDirectory is "." or "") return;
@@ -350,10 +338,16 @@ internal sealed class PortableUpdateTransaction
     private static string ResolveSafe(string root, string relative)
     {
         if (!IsSafeRelativePath(relative)) throw new InvalidDataException("The update package contains an unsafe relative path.");
-        var rootFull = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         var normalized = relative.Replace('\\', '/');
         var candidate = Path.GetFullPath(Path.Combine(rootFull, normalized.Replace('/', Path.DirectorySeparatorChar)));
-        if (!candidate.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("The update package path escaped its root.");
+        var prefix = Path.EndsInDirectorySeparator(rootFull) ? rootFull : rootFull + Path.DirectorySeparatorChar;
+        if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("The update package path escaped its root.");
+        for (var parent = Path.GetDirectoryName(candidate); parent is not null; parent = Path.GetDirectoryName(parent))
+        {
+            if (Directory.Exists(parent) && HasReparsePoint(parent)) throw new InvalidDataException("The update path traverses a reparse point.");
+            if (string.Equals(parent, rootFull, StringComparison.OrdinalIgnoreCase)) break;
+        }
         return candidate;
     }
 
@@ -368,7 +362,8 @@ internal sealed class PortableUpdateTransaction
     {
         var normalized = relative.Replace('\\', '/');
         var first = normalized.Split('/')[0];
-        return first.Equals("WebView2", StringComparison.OrdinalIgnoreCase) ||
+        return first.Equals(".novaclip-update", StringComparison.OrdinalIgnoreCase) ||
+            first.Equals("WebView2", StringComparison.OrdinalIgnoreCase) ||
             first.Equals("Logs", StringComparison.OrdinalIgnoreCase) ||
             first.Equals("Downloads", StringComparison.OrdinalIgnoreCase) ||
             normalized.Equals("settings.json", StringComparison.OrdinalIgnoreCase) ||
@@ -441,7 +436,7 @@ internal sealed class PortableUpdateTransaction
                     IsUserDataPath(file.Path!) ||
                     string.Equals(file.Path, ManifestName, StringComparison.OrdinalIgnoreCase) ||
                     !IsSafeRelativePath(file.Path) ||
-                    !seen.Add(file.Path) ||
+                    !seen.Add(file.Path.Replace('\\', '/')) ||
                     file.Size < 0 ||
                     file.Size > MaxFileBytes ||
                     string.IsNullOrWhiteSpace(file.Sha256) ||
@@ -450,6 +445,7 @@ internal sealed class PortableUpdateTransaction
                 {
                     throw new InvalidDataException("The update package manifest contains an invalid file entry.");
                 }
+                file.Path = file.Path.Replace('\\', '/');
             }
         }
     }

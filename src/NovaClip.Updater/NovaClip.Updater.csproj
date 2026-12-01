@@ -4,7 +4,9 @@
     <TargetFrameworks>net10.0</TargetFrameworks>
     <RootNamespace>NovaClip.Updater</RootNamespace>
     <AssemblyName>NovaClip.Updater</AssemblyName>
-    <PublishSingleFile>false</PublishSingleFile>
+    <!-- The bootstrap runs a copy of this executable outside the installation. -->
+    <PublishSingleFile Condition="'$(SelfContained)' == 'true' and '$(RuntimeIdentifier)' != ''">true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract Condition="'$(PublishSingleFile)' == 'true'">true</IncludeNativeLibrariesForSelfExtract>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\NovaClip.Core\NovaClip.Core.csproj" />

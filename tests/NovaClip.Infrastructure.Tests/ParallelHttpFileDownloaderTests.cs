@@ -86,6 +86,16 @@ public sealed class ParallelHttpFileDownloaderTests
     }
 
     [Fact]
+    public async Task TransientProbeFailureUsesTheConfiguredRetryPolicy()
+    {
+        using var fixture = new Fixture("probe-error-once");
+        var result = await fixture.Downloader.TryDownloadAsync(fixture.Uri, fixture.Path, 4,
+            new RetryPolicy(2, TimeSpan.Zero), null, CancellationToken.None);
+        Assert.Equal(fixture.Bytes.LongLength, result);
+        Assert.Equal(fixture.Bytes, await File.ReadAllBytesAsync(fixture.Path));
+    }
+
+    [Fact]
     public async Task StalledHeadersTimeOut()
     {
         using var fixture = new Fixture("stall-headers");
@@ -133,6 +143,7 @@ public sealed class ParallelHttpFileDownloaderTests
     private sealed class Handler(byte[] bytes, string mode) : HttpMessageHandler
     {
         private int _active;
+        private int _probes;
         public int Peak;
         public int PartRequests;
         public string ETag = "\"version-1\"";
@@ -143,6 +154,8 @@ public sealed class ParallelHttpFileDownloaderTests
             var from = range.From!.Value;
             var to = range.To!.Value;
             var probe = from == 0 && to == 0;
+            if (probe && mode == "probe-error-once" && Interlocked.Increment(ref _probes) == 1)
+                throw new HttpRequestException("Connection lost during probe.");
             if (!probe)
             {
                 Interlocked.Increment(ref PartRequests);

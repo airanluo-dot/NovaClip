@@ -110,7 +110,7 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
             RecordIgnored("MediaDetection.StaleObservationIgnored");
             return Task.CompletedTask;
         }
-        if (observation.Endpoint.Scheme is not ("http" or "https") ||
+        if (observation.Endpoint is not { IsAbsoluteUri: true } || observation.Endpoint.Scheme is not ("http" or "https") ||
             !IsBilibiliHost(observation.Endpoint.Host) ||
             !observation.Endpoint.AbsolutePath.Contains("/playurl", StringComparison.OrdinalIgnoreCase))
         {
@@ -171,7 +171,16 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
         }
         var media = resolved.Media;
         if (media is not null)
+        {
+            // A BV/AV alone identifies every part. Without a CID in the request,
+            // body or page evidence this result can never be bound to a part.
+            if (media.Cid is not > 0 && media.EpisodeId is not > 0)
+            {
+                RecordIgnored("MediaDetection.UnrelatedObservationIgnored");
+                return;
+            }
             evidence = evidence with { Bvid = media.Bvid, Aid = media.Aid, Cid = media.Cid, EpisodeId = media.EpisodeId };
+        }
         var track = media?.VideoTrack ?? media?.AudioTrack;
         var result = new MediaDetectionResult(resolved.IsSuccess,
             resolved.IsSuccess ? MediaDetectionState.Ready : resolved.Error?.Code is "RESOLVE_VIP_REQUIRED" or "RESOLVE_LOGIN_REQUIRED"
@@ -192,7 +201,7 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
                 // Context arrival reconciles the bounded queue synchronously.
                 if (_pending.Count == PendingObservationLimit) _pending.RemoveAt(0);
                 _pending.Add(new PendingObservation(evidence, result));
-                snapshot = _snapshot.State == MediaDetectionState.Ready
+                snapshot = _snapshot.State is MediaDetectionState.Ready or MediaDetectionState.PermissionDenied or MediaDetectionState.Unsupported or MediaDetectionState.Error
                     ? AddDiagnosticLocked("MediaDetection.AwaitingIdentity", MediaDetectionState.WaitingForPageContext)
                     : TransitionLocked(MediaDetectionState.WaitingForPageContext, "MediaDetection.AwaitingIdentity");
             }
@@ -348,7 +357,7 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
             Bvid = page.Bvid ?? media.Bvid, Aid = page.Aid ?? media.Aid, Cid = page.Cid ?? media.Cid,
             EpisodeId = page.EpisodeId ?? media.EpisodeId, EpisodeTitle = page.EpisodeTitle ?? media.EpisodeTitle,
             IsBangumi = page.IsBangumi || media.IsBangumi, Source = media.Source,
-            QualityOptions = media.QualityOptions, CodecOptions = media.CodecOptions,
+            PlayerQualityId = media.PlayerQualityId, QualityOptions = media.QualityOptions, CodecOptions = media.CodecOptions,
             Tracks = media.Tracks, LegacySegments = media.LegacySegments
         };
     }
@@ -360,7 +369,7 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
         return a.Title == b.Title && a.PageUrl == b.PageUrl && a.Bvid == b.Bvid && a.Aid == b.Aid && a.Cid == b.Cid &&
             a.EpisodeId == b.EpisodeId && a.EpisodeTitle == b.EpisodeTitle && a.IsBangumi == b.IsBangumi &&
             a.Tracks.Count == b.Tracks.Count && a.LegacySegments.Count == b.LegacySegments.Count &&
-            a.QualityOptions.SequenceEqual(b.QualityOptions) && a.CodecOptions.SequenceEqual(b.CodecOptions) &&
+            a.PlayerQualityId == b.PlayerQualityId && a.QualityOptions.SequenceEqual(b.QualityOptions) && a.CodecOptions.SequenceEqual(b.CodecOptions) &&
             a.Tracks.Zip(b.Tracks).All(pair => EquivalentTrack(pair.First, pair.Second)) &&
             a.LegacySegments.Zip(b.LegacySegments).All(pair => pair.First.Index == pair.Second.Index &&
                 pair.First.Size == pair.Second.Size && pair.First.DurationSeconds == pair.Second.DurationSeconds &&

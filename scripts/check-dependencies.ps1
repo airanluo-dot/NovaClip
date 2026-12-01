@@ -12,24 +12,31 @@ if ($globalJson -notmatch '"rollForward"\s*:\s*"disable"') { throw "DEPENDENCY_P
 $noticePath = Join-Path $root "docs\THIRD_PARTY_NOTICES.md"
 if (-not (Test-Path $noticePath)) { throw "DEPENDENCY_POLICY_LICENSE_MANIFEST_MISSING" }
 $noticeText = Get-Content $noticePath -Raw
-$packageIds = [regex]::Matches($props, '<PackageVersion\s+Include="([^"]+)"') |
-    ForEach-Object { $_.Groups[1].Value } |
-    Sort-Object -Unique
-foreach ($packageId in $packageIds) {
+$referenceProject = Join-Path $root "src\NovaClip.Contracts\NovaClip.Contracts.csproj"
+$inventory = & dotnet msbuild $referenceProject -nologo -getItem:PackageVersion
+if ($LASTEXITCODE -ne 0) { throw "DEPENDENCY_POLICY_VERSION_EVALUATION_FAILED" }
+$packages = ($inventory -join "`n" | ConvertFrom-Json).Items.PackageVersion
+if (-not $packages) { throw "DEPENDENCY_POLICY_CENTRAL_VERSIONS_REQUIRED" }
+foreach ($package in $packages) {
+    $packageId = $package.Identity
+    $version = $package.Version
+    # NuGet also accepts a single exact version enclosed in square brackets.
+    if ($version -match '^\[(.+)\]$') { $version = $Matches[1] }
+    if ($version -notmatch '^\d+(\.\d+){0,3}(\+[0-9A-Za-z.-]+)?$') {
+        throw "DEPENDENCY_POLICY_FLOATING_OR_PREVIEW_VERSION:$packageId=$version"
+    }
     if ($noticeText -notmatch ("(?m)^\|\s*" + [regex]::Escape($packageId) + "\s*\|")) {
         throw "DEPENDENCY_POLICY_LICENSE_ENTRY_MISSING:" + $packageId
     }
 }
 if (-not (Test-Path (Join-Path $root "scripts\write-dependency-sbom.ps1"))) { throw "DEPENDENCY_POLICY_SBOM_SCRIPT_MISSING" }
 
-$versions = [regex]::Matches($props, 'Version="([^"]+)"')
-foreach ($match in $versions) {
-    if ($match.Groups[1].Value -match "[*]|^\s*$|[-+](preview|alpha|beta)") { throw "DEPENDENCY_POLICY_FLOATING_OR_PREVIEW_VERSION:" + $match.Groups[1].Value }
-}
 $projects = Get-ChildItem (Join-Path $root "src"), (Join-Path $root "tests") -Recurse -File -Filter *.csproj
 foreach ($project in $projects) {
-    $text = Get-Content $project.FullName -Raw
-    if ($text -match '<PackageReference[^>]+Version=') { throw "DEPENDENCY_POLICY_PROJECT_VERSION_OVERRIDE:" + $project.FullName }
+    [xml]$projectXml = Get-Content $project.FullName -Raw
+    if ($projectXml.SelectSingleNode('//PackageReference[@Version or @VersionOverride or Version or VersionOverride]')) {
+        throw "DEPENDENCY_POLICY_PROJECT_VERSION_OVERRIDE:" + $project.FullName
+    }
 }
 $workflowFiles = Get-ChildItem (Join-Path $root ".github\workflows") -File -Filter *.yml
 foreach ($workflow in $workflowFiles) {

@@ -9,6 +9,7 @@ public partial class App : Application
     private Window? _startupFailureWindow;
     private SingleInstanceCoordinator? _singleInstance;
     private bool _resourcesFailed;
+    private readonly Queue<string?> _pendingActivations = new();
 
     public App()
     {
@@ -47,14 +48,16 @@ public partial class App : Application
         if (_resourcesFailed) return;
         try
         {
-            var launchArgument = args.Arguments;
-            _singleInstance = await SingleInstanceCoordinator.AcquireOrForwardAsync(launchArgument);
+            // Unpackaged WinUI launches may expose the URL only through the process arguments.
+            var launchArgument = Environment.GetCommandLineArgs().Skip(1).FirstOrDefault() ?? args.Arguments;
+            var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+            _singleInstance = await SingleInstanceCoordinator.AcquireOrForwardAsync(launchArgument,
+                onActivate: (_, activation) => dispatcher.TryEnqueue(() => HandleActivation(activation.Argument)));
             if (_singleInstance is null)
             {
                 Exit();
                 return;
             }
-            _singleInstance.ActivateRequested += SingleInstance_ActivateRequested;
 
             await AppServices.InitializeAsync();
             StartupDiagnostics.Configure(AppServices.Settings.DebugLogging);
@@ -65,8 +68,8 @@ public partial class App : Application
             }
 
             MainWindow = new MainWindow();
-            MainWindow.Activate();
-            MainWindow.DispatcherQueue.TryEnqueue(() => ApplyActivationArgument(launchArgument));
+            HandleActivation(launchArgument);
+            while (_pendingActivations.TryDequeue(out var pending)) HandleActivation(pending);
             if (Environment.GetEnvironmentVariable("NOVACLIP_CI_SMOKE") == "1")
             {
                 await MainWindow.RunSmokeNavigationAsync();
@@ -97,27 +100,16 @@ public partial class App : Application
         coordinator?.Dispose();
     }
 
-    private void SingleInstance_ActivateRequested(object? sender, SingleInstanceActivationEventArgs e)
+    private void HandleActivation(string? argument)
     {
-        MainWindow?.DispatcherQueue.TryEnqueue(() =>
+        if (MainWindow is { } window)
         {
-            MainWindow?.Activate();
-            ApplyActivationArgument(e.Argument);
-        });
-    }
-
-    private static void ApplyActivationArgument(string? argument)
-    {
-        var page = Pages.BrowserPage.Current ?? Pages.BrowserPage.Instance;
-        if (page is null) return;
-
-        if (string.IsNullOrWhiteSpace(argument))
-        {
-            page.FocusAddressBar();
-            return;
+            window.OpenBrowser(argument);
         }
-
-        page.NavigateAddress(argument);
+        else
+        {
+            _pendingActivations.Enqueue(argument);
+        }
     }
 
     private void ShowStartupFailure(Exception exception)

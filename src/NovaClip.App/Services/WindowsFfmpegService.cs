@@ -19,7 +19,7 @@ public sealed class WindowsFfmpegService : IFfmpegService
     public bool IsAvailable => FindFfmpeg() is not null;
     public string? Locate() => FindFfmpeg();
     public Task<bool> CheckAvailabilityAsync(CancellationToken cancellationToken = default) =>
-        Task.Run(() => IsAvailable, cancellationToken);
+        TestAsync(cancellationToken);
 
     public async Task<FfmpegResult> MergeAsync(
         string videoPath,
@@ -125,30 +125,17 @@ public sealed class WindowsFfmpegService : IFfmpegService
 
             stdoutTask = CaptureTailAsync(process.StandardOutput);
             stderrTask = CaptureTailAsync(process.StandardError);
-            try
-            {
-                await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                TryKill(process);
-                await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-                await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
-                throw;
-            }
-
-            await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(cancellationToken).ConfigureAwait(false);
             var output = await stdoutTask.ConfigureAwait(false);
             var error = await stderrTask.ConfigureAwait(false);
             var success = process.ExitCode == 0 &&
-                (outputPath is null || File.Exists(outputPath) && new FileInfo(outputPath).Length > 0);
+                (outputPath is null
+                    ? output.StartsWith("ffmpeg version ", StringComparison.OrdinalIgnoreCase) ||
+                      error.StartsWith("ffmpeg version ", StringComparison.OrdinalIgnoreCase)
+                    : File.Exists(outputPath) && new FileInfo(outputPath).Length > 0);
             var diagnostic = string.IsNullOrWhiteSpace(error) ? output : error;
             return new FfmpegResult(success, process.ExitCode, success ? outputPath : null, success ? null : diagnostic.Trim());
-        }
-        catch (OperationCanceledException)
-        {
-            TryKill(process);
-            throw;
         }
         catch (Exception exception)
         {
@@ -157,25 +144,34 @@ public sealed class WindowsFfmpegService : IFfmpegService
             {
                 try
                 {
-                    await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-                    await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+                    await Task.WhenAll(process.WaitForExitAsync(CancellationToken.None), stdoutTask, stderrTask)
+                        .WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
                 }
-                catch
-                {
-                    // Preserve the original process failure.
-                }
+                catch (Exception drainException) { StartupDiagnostics.Warning("Could not drain FFmpeg process.", drainException); }
             }
+
+            if (exception is OperationCanceledException) throw;
             return new FfmpegResult(false, -1, null, exception.Message);
         }
     }
 
     public async Task<bool> TestAsync(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var executable = FindFfmpeg();
         if (executable is null) return false;
 
-        var result = await RunProcessAsync(executable, ["-version"], null, cancellationToken).ConfigureAwait(false);
-        return result.Success;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        try
+        {
+            var result = await RunProcessAsync(executable, ["-version"], null, deadline.Token).ConfigureAwait(false);
+            return result.Success;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
     }
 
     private string? FindFfmpeg()

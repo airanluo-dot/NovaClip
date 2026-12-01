@@ -14,22 +14,14 @@ internal static class StartupDiagnostics
 
     private static readonly object Gate = new();
     private static readonly Regex SecretPattern = new(
-        @"(?ix)(?<key>cookie|set-cookie|authorization|proxy-authorization|x-api-key|access_token|refresh_token|sessdata|bili_jct)\s*[:=]\s*(?<value>[^\r\n,;]*)",
+        @"(?ix)(?<key>cookie|set-cookie|authorization|proxy-authorization|x-api-key)\s*[:=]\s*[^\r\n]*|(?<key>access_token|refresh_token|sessdata|bili_jct)\s*[:=]\s*(?<value>[^\r\n,;]*)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex UrlQueryPattern = new(
         @"(?<base>https?://[^\s?]+)\?[^\s#]*",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static bool _debugEnabled;
 
-    public static string LogPath
-    {
-        get
-        {
-            var root = GetLogRoot();
-            Directory.CreateDirectory(root);
-            return Path.Combine(root, "startup.log");
-        }
-    }
+    public static string LogPath => Path.Combine(GetLogRoot(), "startup.log");
 
     public static void Configure(bool debugEnabled) => Volatile.Write(ref _debugEnabled, debugEnabled);
 
@@ -66,6 +58,7 @@ internal static class StartupDiagnostics
             var path = LogPath;
             lock (Gate)
             {
+                Directory.CreateDirectory(GetLogRoot());
                 if (File.Exists(path) && new FileInfo(path).Length >= MaxLogFileBytes)
                 {
                     Roll(path);
@@ -83,7 +76,7 @@ internal static class StartupDiagnostics
         }
     }
 
-    private static string Redact(string value)
+    internal static string Redact(string value)
     {
         var redacted = value ?? string.Empty;
         redacted = SecretPattern.Replace(

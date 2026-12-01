@@ -103,6 +103,16 @@ jobs:
             $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($hash -ne $file.sha256) { throw "PACKAGE_MANIFEST_HASH_MISMATCH:" + $file.path }
           }
+          # Updates run a renamed copy of the EXE from an otherwise empty directory.
+          $bootstrapDir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString("N")))
+          try {
+            $bootstrap = Join-Path $bootstrapDir.FullName "NovaClip.Updater.bootstrap.exe"
+            Copy-Item -LiteralPath (Join-Path $portable.FullName "NovaClip.Updater.exe") -Destination $bootstrap
+            $probe = Start-Process -FilePath $bootstrap -WorkingDirectory $bootstrapDir.FullName -PassThru -Wait
+            if ($probe.ExitCode -ne 2) { throw "UPDATER_BOOTSTRAP_LOAD_FAILED" } # Expected invalid-arguments exit.
+          } finally {
+            Remove-Item -LiteralPath $bootstrapDir.FullName -Recurse -Force
+          }
       - name: Smoke test real page construction
         shell: pwsh
         run: |
@@ -221,16 +231,27 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'create' && github.ref_type == 'branch' && github.actor == github.repository_owner && github.ref_name == format('publish/v{0}', needs.build.outputs.version))
     needs: build
+    concurrency:
+      group: publish-${{ needs.build.outputs.version }}
+      cancel-in-progress: false
     permissions:
       contents: write
     runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ needs.build.outputs.version }}
+      RELEASE_PRERELEASE: ${{ contains(needs.build.outputs.version, '-') && 'true' || 'false' }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - name: Validate explicit publication request
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
+          if test "$RELEASE_PRERELEASE" = 'false'; then
+            test -s "docs/RELEASE_$RELEASE_VERSION.md"
+          fi
           if test "$GITHUB_EVENT_NAME" = 'create'; then
             main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
             test "$GITHUB_SHA" = "$main_sha" || { echo 'Publication branch must match current main'; exit 1; }
@@ -247,24 +268,24 @@ jobs:
           name: NovaClip-${{ needs.build.outputs.runtime_identifier }}-${{ github.sha }}
           path: release-assets
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
-        id: prerelease_draft
+        id: release_draft
         with:
           draft: true
-          prerelease: true
+          prerelease: ${{ env.RELEASE_PRERELEASE }}
           tag_name: v${{ needs.build.outputs.version }}
           target_commitish: ${{ github.sha }}
           name: NovaClip v${{ needs.build.outputs.version }}
-          generate_release_notes: true
+          body_path: ${{ env.RELEASE_PRERELEASE == 'false' && format('docs/RELEASE_{0}.md', needs.build.outputs.version) || '' }}
+          generate_release_notes: ${{ env.RELEASE_PRERELEASE }}
           files: |
             release-assets/*.zip
             release-assets/SHA256SUMS.txt
             release-assets/novaclip-build.json
-      - name: Upload compatible setup asset and publish complete prerelease
+      - name: Upload compatible setup asset and publish verified release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ needs.build.outputs.version }}
           RELEASE_RUNTIME_IDENTIFIER: ${{ needs.build.outputs.runtime_identifier }}
-          RELEASE_DRAFT_ID: ${{ steps.prerelease_draft.outputs.id }}
+          RELEASE_DRAFT_ID: ${{ steps.release_draft.outputs.id }}
         run: |
           set -euo pipefail
           release_id="$RELEASE_DRAFT_ID"
@@ -305,4 +326,6 @@ jobs:
               assert asset['content_type'] == expected_type, 'RELEASE_ASSET_TYPE_MISMATCH'
           print('Release commit, version, asset set, sizes, MIME and SHA-256 verified')
           PY
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -F prerelease=true --jq '.html_url'
+          latest=true
+          if test "$RELEASE_PRERELEASE" = 'true'; then latest=false; fi
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -F "prerelease=$RELEASE_PRERELEASE" -f "make_latest=$latest" --jq '.html_url'

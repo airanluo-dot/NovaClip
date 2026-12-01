@@ -16,6 +16,19 @@ public sealed class PlayUrlNormalizerTests
         Assert.Equal(2, result.Media!.Tracks.Count);
         Assert.Equal(2, result.Media.VideoTrack!.Urls.Count);
         Assert.Equal("1080P 高清", result.Media.QualityOptions.Single(item => item.Id == 80).Description);
+        Assert.Equal(new CodecOption(7, "AVC"), Assert.Single(result.Media.CodecOptions));
+    }
+
+    [Fact]
+    public void PreservesQualityLabelsWhenDescriptionsAreIncomplete()
+    {
+        const string json = """
+            {"accept_quality":[80,null,64,32],"accept_description":["Full HD","unused","HD"],
+             "support_formats":[{"quality":32,"new_description":"SD"},{"quality":16,"new_description":"Low"}],
+             "durl":[{"url":"https://media.example/part"}]}
+            """;
+        var result = new PlayUrlNormalizer().Normalize(json, new PlayUrlContext("https://www.bilibili.com/video/BV1TEST", "Legacy"));
+        Assert.Equal([new(80, "Full HD"), new(64, "HD"), new(32, "SD"), new(16, "Low")], result.Media!.QualityOptions);
     }
 
     [Fact]
@@ -25,7 +38,34 @@ public sealed class PlayUrlNormalizerTests
         var result = new PlayUrlNormalizer().Normalize(json, new PlayUrlContext("https://www.bilibili.com/video/BV1TEST", "Legacy"));
         Assert.True(result.IsSuccess);
         Assert.Empty(result.Media!.Tracks);
-        Assert.Single(result.Media.LegacySegments);
+        var segment = Assert.Single(result.Media.LegacySegments);
+        Assert.Equal(["https://cdn.example/legacy.mp4", "https://backup.example/legacy.mp4"],
+            segment.Urls.Select(candidate => candidate.Url));
+    }
+
+    [Fact]
+    public void DurlWithAMissingPartNeverProducesATruncatedDownload()
+    {
+        const string segments = """
+            [{"url":"https://media.example/part1"}, {}, {"url":"https://media.example/part3"}]
+            """;
+        var context = new PlayUrlContext("https://www.bilibili.com/video/BV1TEST", "Legacy");
+        var result = new PlayUrlNormalizer().Normalize("{\"durl\":" + segments + "}", context);
+        Assert.False(result.IsSuccess);
+        var mixed = new PlayUrlNormalizer().Normalize(
+            "{\"dash\":{\"video\":[{\"base_url\":\"https://media.example/video\"}]},\"durl\":" + segments + "}", context);
+        Assert.True(mixed.IsSuccess);
+        Assert.NotNull(mixed.Media!.VideoTrack);
+        Assert.Empty(mixed.Media.LegacySegments);
+    }
+
+    [Fact]
+    public void LegacyPartWithOnlyABackupIsStillDownloadable()
+    {
+        const string json = """{"durl":[{"url":"", "backupUrl":["https://media.example/part"]}]}""";
+        var result = new PlayUrlNormalizer().Normalize(json, new PlayUrlContext("https://www.bilibili.com/video/BV1TEST", "Legacy"));
+        var segment = Assert.Single(result.Media!.LegacySegments);
+        Assert.Equal("https://media.example/part", Assert.Single(segment.Urls).Url);
     }
 
     [Fact]

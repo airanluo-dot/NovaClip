@@ -23,18 +23,25 @@ public sealed class SingleInstanceCoordinator : IDisposable
     private readonly Task _serverTask;
     private int _disposed;
 
-    private SingleInstanceCoordinator(Mutex mutex)
+    private SingleInstanceCoordinator(Mutex mutex, EventHandler<SingleInstanceActivationEventArgs>? onActivate)
     {
         _mutex = mutex;
+        ActivateRequested += onActivate;
         _serverTask = ListenAsync();
     }
 
     public event EventHandler<SingleInstanceActivationEventArgs>? ActivateRequested;
 
-    public static async Task<SingleInstanceCoordinator?> AcquireOrForwardAsync(
-        string? argument = null,
+    public static Task<SingleInstanceCoordinator?> AcquireOrForwardAsync(
+        string? argument = null, CancellationToken cancellationToken = default) =>
+        AcquireOrForwardAsync(argument, null, cancellationToken);
+
+    internal static async Task<SingleInstanceCoordinator?> AcquireOrForwardAsync(
+        string? argument,
+        EventHandler<SingleInstanceActivationEventArgs>? onActivate,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var mutex = new Mutex(initiallyOwned: false, MutexName, out _);
         var ownsMutex = false;
         try
@@ -42,7 +49,7 @@ public sealed class SingleInstanceCoordinator : IDisposable
             try { ownsMutex = mutex.WaitOne(0); }
             catch (AbandonedMutexException) { ownsMutex = true; }
 
-            if (ownsMutex) return new SingleInstanceCoordinator(mutex);
+            if (ownsMutex) return new SingleInstanceCoordinator(mutex, onActivate);
 
             if (!await ForwardActivateAsync(argument, cancellationToken).ConfigureAwait(false))
             {
@@ -72,7 +79,8 @@ public sealed class SingleInstanceCoordinator : IDisposable
             await client.ConnectAsync(500, cancellationToken).ConfigureAwait(false);
             await using var writer = new StreamWriter(client, new UTF8Encoding(false), 256, leaveOpen: true)
             {
-                AutoFlush = true
+                AutoFlush = true,
+                NewLine = "\n"
             };
 
             var boundedArgument = string.IsNullOrWhiteSpace(argument)
@@ -80,10 +88,10 @@ public sealed class SingleInstanceCoordinator : IDisposable
                 : argument.Trim() is { Length: <= MaxArgumentCharacters } normalized ? normalized : null;
             var payload = JsonSerializer.Serialize(new ActivationCommand("activate", boundedArgument));
             if (Encoding.UTF8.GetByteCount(payload) > MaxCommandBytes) return false;
-            await writer.WriteLineAsync(payload).ConfigureAwait(false);
+            await writer.WriteLineAsync(payload.AsMemory(), cancellationToken).ConfigureAwait(false);
             return true;
         }
-        catch (Exception exception) when (exception is TimeoutException or IOException or OperationCanceledException)
+        catch (Exception exception) when (exception is TimeoutException or IOException)
         {
             return false;
         }
@@ -100,7 +108,7 @@ public sealed class SingleInstanceCoordinator : IDisposable
                     PipeDirection.In,
                     1,
                     PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous);
+                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await server.WaitForConnectionAsync(_stopSource.Token).ConfigureAwait(false);
                 string? command;
                 using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stopSource.Token))
@@ -111,7 +119,7 @@ public sealed class SingleInstanceCoordinator : IDisposable
                         command = await ActivationMessageReader.ReadAsync(server, MaxCommandBytes, deadline.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (!_stopSource.IsCancellationRequested) { continue; }
-                    catch (Exception exception) when (exception is IOException or DecoderFallbackException) { continue; }
+                    catch (Exception exception) when (exception is IOException or InvalidDataException or DecoderFallbackException) { continue; }
                 }
                 if (command is null) continue;
 

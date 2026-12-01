@@ -69,14 +69,17 @@ public sealed class DownloaderTests
         }
     }
 
-    [Fact]
-    public async Task FallsBackToBackupUrlAfterServerFailure()
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Gone)]
+    public async Task FallsBackToBackupUrlAfterServerFailure(HttpStatusCode status)
     {
         var root = CreateRoot();
         try
         {
             var path = Path.Combine(root, "audio.part");
-            var handler = new FallbackHandler();
+            var handler = new FallbackHandler(status);
             var downloader = new HttpRangeDownloader(new HttpClient(handler));
             var track = new MediaTrack
             {
@@ -186,6 +189,191 @@ public sealed class DownloaderTests
         }
     }
 
+    [Theory]
+    [InlineData("range-unsatisfiable")]
+    [InlineData("wrong-unit")]
+    [InlineData("unknown-total")]
+    [InlineData("wrong-end")]
+    [InlineData("changed-validator")]
+    public async Task UnusableRangeRestartsFromTheFullRepresentation(string mode)
+    {
+        const string url = "https://cdn.example/video.m4s";
+        var root = CreateRoot();
+        try
+        {
+            var path = Path.Combine(root, "video.part");
+            await File.WriteAllBytesAsync(path, [1, 2]);
+            await WriteResumeMetadataAsync(path, url, "\"fixture-v1\"", mode == "unknown-total" ? null : 4);
+            var calls = 0;
+            using var client = new HttpClient(new ResponseHandler(request =>
+            {
+                calls++;
+                if (request.Headers.Range is null)
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([5, 6, 7, 8]) };
+
+                if (mode == "range-unsatisfiable") return new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable);
+                var partial = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent([7, 8]) };
+                partial.Headers.ETag = new EntityTagHeaderValue(mode == "changed-validator" ? "\"fixture-v2\"" : "\"fixture-v1\"");
+                partial.Content.Headers.ContentRange = mode == "unknown-total"
+                    ? new ContentRangeHeaderValue(2, 3)
+                    : new ContentRangeHeaderValue(2, mode == "wrong-end" ? 2 : 3, 4)
+                      { Unit = mode == "wrong-unit" ? "items" : "bytes" };
+                return partial;
+            }));
+            var downloader = new HttpRangeDownloader(client);
+            var track = new MediaTrack { Type = TrackType.Video, TrackId = "video", Urls = [new MediaUrlCandidate(url)] };
+
+            Assert.Equal(4, await downloader.DownloadTrackAsync(track, path, new RetryPolicy(1), null, null, CancellationToken.None));
+            Assert.Equal(2, calls);
+            Assert.Equal(new byte[] { 5, 6, 7, 8 }, await File.ReadAllBytesAsync(path));
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Fact]
+    public async Task WeakETagCannotAuthorizeAppendingToAnEarlierRepresentation()
+    {
+        const string url = "https://cdn.example/video.m4s";
+        var root = CreateRoot();
+        try
+        {
+            var path = Path.Combine(root, "video.part");
+            var calls = 0;
+            using var client = new HttpClient(new ResponseHandler(request =>
+            {
+                Assert.Null(request.Headers.Range);
+                byte[] bytes = ++calls == 1 ? [1, 2] : [5, 6, 7, 8];
+                var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
+                response.Headers.ETag = new EntityTagHeaderValue("\"equivalent\"", isWeak: true);
+                response.Content.Headers.ContentLength = 4;
+                return response;
+            }));
+            var downloader = new HttpRangeDownloader(client);
+            var track = new MediaTrack { Type = TrackType.Video, TrackId = "video", Urls = [new MediaUrlCandidate(url)] };
+
+            await Assert.ThrowsAsync<IOException>(() => downloader.DownloadTrackAsync(track, path, new RetryPolicy(1), null, null, CancellationToken.None));
+            Assert.Equal(4, await downloader.DownloadTrackAsync(track, path, new RetryPolicy(1), null, null, CancellationToken.None));
+            Assert.Equal(new byte[] { 5, 6, 7, 8 }, await File.ReadAllBytesAsync(path));
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Theory]
+    [InlineData("https://www.bilibili.com/media", true)]
+    [InlineData("http://www.bilibili.com/media", false)]
+    [InlineData("https://media.example.test/file", false)]
+    public async Task BrowserCookiesAreSentOnlyToTrustedHttpsMediaUrls(string url, bool expectsCookie)
+    {
+        var root = CreateRoot();
+        try
+        {
+            using var client = new HttpClient(new ResponseHandler(request =>
+            {
+                Assert.Equal(expectsCookie, request.Headers.Contains("Cookie"));
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([1]) };
+            }));
+            var downloader = new HttpRangeDownloader(client);
+            var track = new MediaTrack { Type = TrackType.Video, TrackId = "video", Urls = [new MediaUrlCandidate(url)] };
+
+            await downloader.DownloadTrackAsync(track, Path.Combine(root, "video.part"), new RetryPolicy(1),
+                null, new MediaRequestHeaders(Cookie: "fixture=1"), CancellationToken.None);
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DashReportsCombinedLengthsFromHttpAndCountsChunkedTracksAtCompletion(bool chunked)
+    {
+        var root = CreateRoot();
+        try
+        {
+            var body = new byte[200_000];
+            using var client = new HttpClient(new ResponseHandler(_ =>
+                new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = chunked ? new StreamContent(new UnknownLengthStream(body)) : new ByteArrayContent(body)
+                }));
+            var request = DashRequest(root);
+            var reports = new List<DownloadProgress>();
+            await new HttpRangeDownloader(client).DownloadAsync(request,
+                new InlineProgress<DownloadProgress>(reports.Add), CancellationToken.None);
+
+            var expected = 2L * body.Length;
+            Assert.Equal(expected, reports[^1].DownloadedBytes);
+            Assert.Equal(expected, reports[^1].TotalBytes);
+            if (chunked)
+                Assert.Contains(reports, item => item.DownloadedBytes > 0 && item.TotalBytes is null);
+            else
+                Assert.Contains(reports, item => item.TotalBytes == expected && item.DownloadedBytes < expected);
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Fact]
+    public async Task TerminalTrackFailureCancelsTheOtherTransferAndPreservesTheCause()
+    {
+        var root = CreateRoot();
+        try
+        {
+            var handler = new FailingDashHandler();
+            using var client = new HttpClient(handler);
+            var downloader = new HttpRangeDownloader(client);
+            using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var error = await Assert.ThrowsAsync<HttpRequestException>(() => downloader.DownloadAsync(
+                DashRequest(root), new InlineProgress<DownloadProgress>(_ => { }), watchdog.Token));
+            Assert.Equal(HttpStatusCode.NotFound, error.StatusCode);
+            Assert.False(watchdog.IsCancellationRequested);
+            Assert.True(handler.AudioCancelled);
+            Assert.Equal(0, downloader.Connections.Active);
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    private static DownloadRequest DashRequest(string root)
+    {
+        var video = new MediaTrack { TrackId = "video", Type = TrackType.Video, Urls = [new MediaUrlCandidate("https://cdn.example/video")] };
+        var audio = new MediaTrack { TrackId = "audio", Type = TrackType.Audio, Urls = [new MediaUrlCandidate("https://cdn.example/audio")] };
+        var media = new MediaDescriptor
+        {
+            Title = "fixture", PageUrl = "https://www.bilibili.com/video/BV1TEST",
+            Source = ResolverStrategy.PlayUrlResponse, Tracks = [video, audio]
+        };
+        return new DownloadRequest(Guid.NewGuid(), media, video, audio, root, "fixture.mp4", new RetryPolicy(1));
+    }
+
+    private sealed class UnknownLengthStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override bool CanSeek => false;
+    }
+
+    private sealed class FailingDashHandler : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _audioStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool AudioCancelled { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.AbsolutePath == "/video")
+            {
+                await _audioStarted.Task.WaitAsync(cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
+            _audioStarted.SetResult();
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken); }
+            finally { AudioCancelled = cancellationToken.IsCancellationRequested; }
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
+    private sealed class ResponseHandler(Func<HttpRequestMessage, HttpResponseMessage> response) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(response(request));
+    }
+
     private static string CreateRoot()
     {
         var root = Path.Combine(
@@ -205,7 +393,7 @@ public sealed class DownloaderTests
         string path,
         string url,
         string etag,
-        long totalLength)
+        long? totalLength)
     {
         var metadata = new
         {
@@ -265,7 +453,7 @@ public sealed class DownloaderTests
         }
     }
 
-    private sealed class FallbackHandler : HttpMessageHandler
+    private sealed class FallbackHandler(HttpStatusCode status) : HttpMessageHandler
     {
         public int RequestCount { get; private set; }
 
@@ -277,7 +465,7 @@ public sealed class DownloaderTests
             if (request.RequestUri!.AbsoluteUri.EndsWith("bad", StringComparison.Ordinal))
             {
                 return Task.FromResult(
-                    new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+                    new HttpResponseMessage(status));
             }
 
             return Task.FromResult(

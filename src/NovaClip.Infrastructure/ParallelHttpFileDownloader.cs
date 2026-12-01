@@ -22,19 +22,11 @@ public sealed class ParallelHttpFileDownloader(HttpClient client, TimeSpan? idle
     {
         ArgumentNullException.ThrowIfNull(uri);
         if (uri.Scheme is not ("http" or "https")) throw new ArgumentException("HTTP(S) is required.", nameof(uri));
-        if (!Path.IsPathRooted(stagingPath)) throw new ArgumentException("An absolute staging path is required.", nameof(stagingPath));
+        if (!Path.IsPathFullyQualified(stagingPath)) throw new ArgumentException("An absolute staging path is required.", nameof(stagingPath));
         if (connections <= 1) return null;
-        using var probeLease = await _connections.AcquireAsync(cancellationToken).ConfigureAwait(false);
-        using var probe = NewRequest(uri, 0, 0);
-        using var head = await _deadline.RunAsync(token => client.SendAsync(probe, HttpCompletionOption.ResponseHeadersRead, token), cancellationToken).ConfigureAwait(false);
-        var range = head.Content.Headers.ContentRange;
-        var tag = head.Headers.ETag;
-        if (head.StatusCode != HttpStatusCode.PartialContent || range?.Unit != "bytes" ||
-            range.From != 0 || range.To != 0 || range.Length is not > 0 ||
-            tag is null || tag.IsWeak || HasEncoding(head)) return null;
-        var length = range.Length.Value;
-        head.Dispose();
-        probeLease.Dispose();
+        var source = await _retry.ExecuteAsync(token => ProbeAsync(uri, token), retryPolicy, IsTransient, cancellationToken).ConfigureAwait(false);
+        if (source is null) return null;
+        var (length, tag) = source.Value;
         var ranges = HttpByteRangePlanner.Create(length, connections);
         if (ranges.Count <= 1) return null;
         var cache = stagingPath + ".ranges";
@@ -78,6 +70,8 @@ public sealed class ParallelHttpFileDownloader(HttpClient client, TimeSpan? idle
             return null;
         }
         cancellationToken.ThrowIfCancellationRequested();
+        // The assembled file belongs to the range cache's identity, even if assembly is interrupted.
+        File.Delete(HttpRangeDownloader.GetResumeMetadataPath(stagingPath));
         await using (var output = new FileStream(stagingPath, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous))
         {
             for (var index = 0; index < ranges.Count; index++)
@@ -149,6 +143,19 @@ public sealed class ParallelHttpFileDownloader(HttpClient client, TimeSpan? idle
                 throw;
             }
         }
+    }
+
+    private async Task<(long Length, EntityTagHeaderValue Tag)?> ProbeAsync(Uri uri, CancellationToken cancellationToken)
+    {
+        using var lease = await _connections.AcquireAsync(cancellationToken).ConfigureAwait(false);
+        using var probe = NewRequest(uri, 0, 0);
+        using var response = await _deadline.RunAsync(token => client.SendAsync(probe, HttpCompletionOption.ResponseHeadersRead, token), cancellationToken).ConfigureAwait(false);
+        var range = response.Content.Headers.ContentRange;
+        var tag = response.Headers.ETag;
+        if (response.StatusCode != HttpStatusCode.PartialContent || range?.Unit != "bytes" ||
+            range.From != 0 || range.To != 0 || range.Length is not > 0 ||
+            tag is null || tag.IsWeak || HasEncoding(response)) return null;
+        return (range.Length.Value, tag);
     }
 
     private static string PartPath(string directory, int index) => Path.Combine(directory, $"part-{index:D2}.bin");

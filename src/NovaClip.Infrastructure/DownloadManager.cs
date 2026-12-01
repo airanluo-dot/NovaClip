@@ -70,6 +70,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
 
         var reservation = await _reservations.ReserveAsync(request.TaskId, request.OutputDirectory, request.OutputFileName, cancellationToken).ConfigureAwait(false);
         var added = false;
+        string? newManifest = null;
         try
         {
             var now = DateTimeOffset.UtcNow;
@@ -90,13 +91,22 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
             var work = new DownloadWork(request, snapshot, reservation);
             if (!_work.TryAdd(request.TaskId, work)) throw new InvalidOperationException("A task with this ID already exists.");
             added = true;
-            await PersistCriticalAsync(snapshot).ConfigureAwait(false);
+            if (_repository is not null)
+            {
+                var taskRoot = HttpRangeDownloader.GetTaskRoot(request.OutputDirectory, request.TaskId);
+                Directory.CreateDirectory(taskRoot);
+                var manifestPath = Path.Combine(taskRoot, "task.json");
+                if (!File.Exists(manifestPath)) newManifest = manifestPath;
+                await HttpRangeDownloader.WriteTaskManifestAsync(request, taskRoot, cancellationToken).ConfigureAwait(false);
+            }
+            await PersistCriticalAsync(snapshot, retryOnFailure: false).ConfigureAwait(false);
             Publish(snapshot);
             StartRun(work);
             return request.TaskId;
         }
         catch
         {
+            if (newManifest is not null) TryDeleteFile(newManifest);
             if (added) _work.TryRemove(request.TaskId, out _);
             await _reservations.ReleaseAsync(reservation, CancellationToken.None).ConfigureAwait(false);
             throw;
@@ -140,14 +150,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
         if (previousRun is not null) await ObserveTaskAsync(previousRun).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
 
-        lock (work.Gate)
-        {
-            if (work.Snapshot.State is not (DownloadTaskState.Paused or DownloadTaskState.Failed)) return;
-            work.PauseRequested = false;
-            work.CancelRequested = false;
-        }
-
-        StartRun(work);
+        StartRun(work, retrying: true);
     }
 
     public async Task CancelAsync(Guid taskId, CancellationToken cancellationToken = default)
@@ -167,7 +170,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
             work.PauseRequested = false;
             if (work.Snapshot.State is DownloadTaskState.Paused or DownloadTaskState.Failed)
             {
-                work.Snapshot = work.Snapshot with { State = DownloadTaskState.Cancelled, UpdatedAt = DateTimeOffset.UtcNow };
+                work.Snapshot = work.Snapshot with { State = DownloadTaskState.Cancelled, UpdatedAt = NextUpdate(work.Snapshot) };
                 cancelled = work.Snapshot;
                 run = null;
                 runTask = null;
@@ -182,8 +185,8 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
         if (cancelled is not null)
         {
             Publish(cancelled);
-            await PersistCriticalAsync(cancelled).ConfigureAwait(false);
-            await CleanupCancelledAsync(work).ConfigureAwait(false);
+            try { await PersistCriticalAsync(cancelled).ConfigureAwait(false); }
+            finally { await CleanupCancelledAsync(work).ConfigureAwait(false); }
             return;
         }
 
@@ -234,9 +237,24 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
             cancellationToken.ThrowIfCancellationRequested();
             if (_work.ContainsKey(snapshot.Id)) continue;
             var request = await TryRestoreRequestAsync(snapshot, cancellationToken).ConfigureAwait(false);
+            if (snapshot.OperationState is DurableOperationState.Committed or DurableOperationState.CleanupPending)
+            {
+                var completed = snapshot with
+                {
+                    State = DownloadTaskState.Completed, OperationState = DurableOperationState.Committed, UpdatedAt = NextUpdate(snapshot)
+                };
+                if (request?.DeleteTemporaryFilesAfterMerge == true &&
+                    !await CleanupTaskRootAsync(request, DurableObligationKind.TemporaryCleanup).ConfigureAwait(false))
+                {
+                    completed = completed with { OperationState = DurableOperationState.CleanupPending };
+                }
+                await RecordHistoryAsync(completed).ConfigureAwait(false);
+                await PersistCriticalAsync(completed).ConfigureAwait(false);
+                continue;
+            }
             if (request is null) continue;
 
-            var fileName = Path.GetFileName(snapshot.OutputPath);
+            var fileName = request.OutputFileName;
             var directory = Path.GetDirectoryName(snapshot.OutputPath);
             if (string.IsNullOrWhiteSpace(directory) || string.IsNullOrWhiteSpace(fileName)) continue;
             OutputReservation reservation;
@@ -257,7 +275,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
             {
                 State = shouldResume ? DownloadTaskState.Queued : snapshot.State,
                 OutputPath = reservation.OutputPath,
-                UpdatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = NextUpdate(snapshot),
                 ErrorCode = shouldResume ? null : snapshot.ErrorCode,
                 ErrorMessage = shouldResume ? null : snapshot.ErrorMessage
             };
@@ -268,9 +286,18 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
                 continue;
             }
 
-            Publish(restored);
-            await PersistCriticalAsync(restored).ConfigureAwait(false);
-            if (shouldResume) StartRun(work);
+            try
+            {
+                await PersistCriticalAsync(restored, retryOnFailure: false).ConfigureAwait(false);
+                Publish(restored);
+                if (shouldResume) StartRun(work);
+            }
+            catch
+            {
+                _work.TryRemove(snapshot.Id, out _);
+                await _reservations.ReleaseAsync(reservation, CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
         }
     }
 
@@ -326,19 +353,34 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
         return runs;
     }
 
-    private void StartRun(DownloadWork work)
+    private void StartRun(DownloadWork work, bool retrying = false)
     {
+        var start = new TaskCompletionSource();
         lock (work.Gate)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            if (work.CurrentRun is not null && !work.CurrentRun.Task.IsCompleted) return;
+            if (work.CurrentRun is not null) return;
+            if (retrying)
+            {
+                if (work.Snapshot.State is not (DownloadTaskState.Paused or DownloadTaskState.Failed)) return;
+                work.PauseRequested = false;
+                work.CancelRequested = false;
+            }
             var runId = ++work.RunId;
             var run = new DownloadRun(runId);
-            work.Snapshot = work.Snapshot with { RunId = runId, UpdatedAt = DateTimeOffset.UtcNow };
+            work.Snapshot = work.Snapshot with
+            {
+                RunId = runId, State = DownloadTaskState.Queued, UpdatedAt = NextUpdate(work.Snapshot),
+                ErrorCode = null, ErrorMessage = null
+            };
             work.CurrentRun = run;
-            run.Task = RunAsync(work, run);
+            if (work.PauseRequested || work.CancelRequested) _ = run.RequestStopAsync();
+            run.Task = RunAsync(work, run, start.Task, retrying);
             work.RunTask = run.Task;
         }
+        // Handlers may immediately pause or retry from the first notification.
+        // Make the run awaitable before invoking them and release the work lock first.
+        start.SetResult();
     }
 
     private Admission BeginAdmission() => TryBeginAdmission() ??
@@ -363,11 +405,13 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
         }
     }
 
-    private async Task RunAsync(DownloadWork work, DownloadRun run)
+    private async Task RunAsync(DownloadWork work, DownloadRun run, Task start, bool retrying)
     {
+        await start.ConfigureAwait(false);
         var slotAcquired = false;
         try
         {
+            if (retrying && !await SetStateAsync(work, DownloadTaskState.Queued, run.RunId).ConfigureAwait(false)) return;
             await _slots.WaitAsync(run.StopSource.Token).ConfigureAwait(false);
             slotAcquired = true;
             if (!await SetStateAsync(work, DownloadTaskState.Resolving, run.RunId).ConfigureAwait(false)) return;
@@ -382,10 +426,11 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
                     {
                         DownloadedBytes = Math.Max(0, value.DownloadedBytes),
                         TotalBytes = value.TotalBytes ?? work.Snapshot.TotalBytes,
-                        UpdatedAt = DateTimeOffset.UtcNow
+                        UpdatedAt = NextUpdate(work.Snapshot)
                     };
                     snapshot = work.Snapshot;
                 }
+                _persistence?.EnqueueProgress(snapshot);
                 Publish(snapshot);
             });
 
@@ -435,22 +480,20 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
                 var audioStaging = Path.Combine(taskRoot, "audio.m4s.part");
                 ValidateStagingFile(videoStaging);
                 ValidateStagingFile(audioStaging);
-                await CommitPrimaryAsync(work, videoStaging, run.StopSource.Token).ConfigureAwait(false);
                 var audioName = Path.GetFileNameWithoutExtension(work.GetSnapshot().OutputPath) + "-audio.m4a";
-                OutputReservation? audioReservation = null;
+                var audioReservation = await _reservations.ReserveAsync(work.Request.TaskId, work.Request.OutputDirectory, audioName, run.StopSource.Token).ConfigureAwait(false);
+                OutputReservation? committedAudio = null;
                 try
                 {
-                    audioReservation = await _reservations.ReserveAsync(work.Request.TaskId, work.Request.OutputDirectory, audioName, run.StopSource.Token).ConfigureAwait(false);
-                    var committedAudio = await _reservations.CommitAsync(audioReservation, audioStaging, run.StopSource.Token).ConfigureAwait(false);
-                    StartupDiagnosticsAdapter.Info($"Task {work.Request.TaskId:D} committed secondary audio {committedAudio.OutputPath}.");
+                    committedAudio = await _reservations.CommitAsync(audioReservation, audioStaging, run.StopSource.Token).ConfigureAwait(false);
+                    await CommitPrimaryAsync(work, videoStaging, run.StopSource.Token).ConfigureAwait(false);
                 }
                 catch
                 {
-                    if (audioReservation is not null)
-                    {
-                        try { await _reservations.ReleaseAsync(audioReservation, CancellationToken.None).ConfigureAwait(false); } catch { }
-                    }
-
+                    if (committedAudio is null)
+                        await _reservations.ReleaseAsync(audioReservation, CancellationToken.None).ConfigureAwait(false);
+                    else if (work.GetSnapshot().OperationState != DurableOperationState.Committed)
+                        File.Move(committedAudio.OutputPath, audioStaging, overwrite: false);
                     throw;
                 }
             }
@@ -466,17 +509,14 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
 
             if (work.Request.DeleteTemporaryFilesAfterMerge)
             {
-                var cleanupCompleted = await CleanupTaskRootAsync(work, DurableObligationKind.TemporaryCleanup).ConfigureAwait(false);
+                var cleanupCompleted = await CleanupTaskRootAsync(work.Request, DurableObligationKind.TemporaryCleanup).ConfigureAwait(false);
                 if (!cleanupCompleted)
                 {
-                    await SetStateIfCurrentAsync(work, DownloadTaskState.Completed, run.RunId).ConfigureAwait(false);
                     await SetOperationStateAsync(work, DurableOperationState.CleanupPending, run.RunId).ConfigureAwait(false);
                 }
             }
 
-            if (work.GetSnapshot().State != DownloadTaskState.Completed &&
-                !await SetStateAsync(work, DownloadTaskState.Completed, run.RunId).ConfigureAwait(false)) return;
-            await RecordHistoryAsync(work).ConfigureAwait(false);
+            await SetStateAsync(work, DownloadTaskState.Completed, run.RunId).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (work.IsCancelRequested)
         {
@@ -485,10 +525,6 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
         catch (OperationCanceledException) when (work.IsPauseRequested)
         {
             await SetStateIfCurrentAsync(work, DownloadTaskState.Paused, run.RunId).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            await CompleteCancellationAsync(work, run.RunId).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -505,7 +541,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
                         {
                             ErrorCode = "DOWNLOAD_FAILED",
                             ErrorMessage = exception.Message,
-                            UpdatedAt = DateTimeOffset.UtcNow
+                            UpdatedAt = NextUpdate(work.Snapshot)
                         };
                         failed = work.Snapshot;
                     }
@@ -522,7 +558,6 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
                 {
                     await SetStateIfCurrentAsync(work, DownloadTaskState.Completed, run.RunId).ConfigureAwait(false);
                 }
-                await RecordHistoryAsync(work).ConfigureAwait(false);
             }
             else if (failed is not null)
             {
@@ -551,7 +586,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
         lock (work.Gate)
         {
             work.Reservation = committed;
-            work.Snapshot = work.Snapshot with { OutputPath = committed.OutputPath, OperationState = DurableOperationState.Committed, UpdatedAt = DateTimeOffset.UtcNow };
+            work.Snapshot = work.Snapshot with { OutputPath = committed.OutputPath, OperationState = DurableOperationState.Committed, UpdatedAt = NextUpdate(work.Snapshot) };
             snapshot = work.Snapshot;
         }
         Publish(snapshot);
@@ -560,8 +595,9 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
 
     private async Task CompleteCancellationAsync(DownloadWork work, long runId)
     {
-        if (!await SetStateIfCurrentAsync(work, DownloadTaskState.Cancelled, runId).ConfigureAwait(false)) return;
-        await CleanupCancelledAsync(work).ConfigureAwait(false);
+        await SetStateIfCurrentAsync(work, DownloadTaskState.Cancelled, runId).ConfigureAwait(false);
+        if (work.GetSnapshot().State == DownloadTaskState.Cancelled)
+            await CleanupCancelledAsync(work).ConfigureAwait(false);
     }
 
     private async Task<bool> SetStateIfCurrentAsync(DownloadWork work, DownloadTaskState state, long runId)
@@ -603,10 +639,12 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
             {
                 State = state,
                 OperationState = operationState,
-                UpdatedAt = DateTimeOffset.UtcNow
+                UpdatedAt = NextUpdate(work.Snapshot)
             };
             snapshot = work.Snapshot;
         }
+        // A restart can replay a finalizing task if interrupted during the history write.
+        if (state == DownloadTaskState.Completed) await RecordHistoryAsync(snapshot).ConfigureAwait(false);
         Publish(snapshot);
         await PersistCriticalAsync(snapshot).ConfigureAwait(false);
         return true;
@@ -621,7 +659,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
             work.Snapshot = work.Snapshot with
             {
                 OperationState = operationState,
-                UpdatedAt = DateTimeOffset.UtcNow
+                UpdatedAt = NextUpdate(work.Snapshot)
             };
             snapshot = work.Snapshot;
         }
@@ -632,25 +670,38 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
 
     private void Publish(DownloadTaskSnapshot snapshot)
     {
-        _persistence?.EnqueueProgress(snapshot);
         try { TaskChanged?.Invoke(this, snapshot); }
         catch (Exception exception) { StartupDiagnosticsAdapter.Warning("Download task notification failed.", exception); }
     }
 
-    private async Task PersistCriticalAsync(DownloadTaskSnapshot snapshot)
+    private static DateTimeOffset NextUpdate(DownloadTaskSnapshot snapshot)
     {
-        if (_persistence is not null) await _persistence.EnqueueCriticalAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
+        var now = DateTimeOffset.UtcNow;
+        if (now > snapshot.UpdatedAt) return now;
+        var previous = snapshot.UpdatedAt.ToUniversalTime();
+        return previous == DateTimeOffset.MaxValue ? previous : previous.AddTicks(1);
+    }
+
+    private async Task PersistCriticalAsync(DownloadTaskSnapshot snapshot, bool retryOnFailure = true)
+    {
+        if (_persistence is null) return;
+        try { await _persistence.EnqueueCriticalAsync(snapshot, CancellationToken.None).ConfigureAwait(false); }
+        catch when (retryOnFailure)
+        {
+            _persistence.EnqueueProgress(snapshot);
+            throw;
+        }
     }
 
     private async Task CleanupCancelledAsync(DownloadWork work)
     {
-        await _reservations.ReleaseAsync(work.Reservation).ConfigureAwait(false);
-        await CleanupTaskRootAsync(work, DurableObligationKind.TemporaryCleanup).ConfigureAwait(false);
+        try { await _reservations.ReleaseAsync(work.Reservation).ConfigureAwait(false); }
+        finally { await CleanupTaskRootAsync(work.Request, DurableObligationKind.TemporaryCleanup).ConfigureAwait(false); }
     }
 
-    private async Task<bool> CleanupTaskRootAsync(DownloadWork work, DurableObligationKind kind)
+    private async Task<bool> CleanupTaskRootAsync(DownloadRequest request, DurableObligationKind kind)
     {
-        var root = HttpRangeDownloader.GetTaskRoot(work.Request.OutputDirectory, work.Request.TaskId);
+        var root = HttpRangeDownloader.GetTaskRoot(request.OutputDirectory, request.TaskId);
         if (!IsSafeTaskRoot(root)) return false;
         try
         {
@@ -667,40 +718,47 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
     private async Task ReplayObligationsAsync(CancellationToken cancellationToken)
     {
         if (_obligations is null) return;
-        var pending = await _obligations.GetPendingAsync(100, cancellationToken).ConfigureAwait(false);
-        foreach (var obligation in pending)
+        const int batchSize = 100;
+        var attempted = new HashSet<Guid>();
+        while (true)
         {
-            try
+            var pending = await _obligations.GetPendingAsync(batchSize, cancellationToken).ConfigureAwait(false);
+            var previousCount = attempted.Count;
+            foreach (var obligation in pending)
             {
-                switch (obligation.Kind)
+                if (!attempted.Add(obligation.Id)) continue;
+                try
                 {
-                    case DurableObligationKind.HistoryWrite:
-                        if (_history is null) throw new InvalidOperationException("The history repository is not configured.");
-                        var snapshot = JsonSerializer.Deserialize<DownloadTaskSnapshot>(obligation.Payload);
-                        if (snapshot is null) throw new InvalidDataException("Deferred history payload was invalid.");
-                        await _history.AddAsync(snapshot, cancellationToken).ConfigureAwait(false);
-                        break;
-                    case DurableObligationKind.TemporaryCleanup:
-                        if (!IsSafeTaskRoot(obligation.Payload)) throw new InvalidDataException("Deferred cleanup path was outside a task root.");
-                        if (Directory.Exists(obligation.Payload)) Directory.Delete(obligation.Payload, true);
-                        break;
-                    default:
-                        throw new InvalidDataException("Unsupported deferred obligation kind.");
-                }
+                    switch (obligation.Kind)
+                    {
+                        case DurableObligationKind.HistoryWrite:
+                            if (_history is null) throw new InvalidOperationException("The history repository is not configured.");
+                            var snapshot = JsonSerializer.Deserialize<DownloadTaskSnapshot>(obligation.Payload);
+                            if (snapshot is null) throw new InvalidDataException("Deferred history payload was invalid.");
+                            await _history.AddAsync(snapshot, cancellationToken).ConfigureAwait(false);
+                            break;
+                        case DurableObligationKind.TemporaryCleanup:
+                            if (!IsSafeTaskRoot(obligation.Payload)) throw new InvalidDataException("Deferred cleanup path was outside a task root.");
+                            if (Directory.Exists(obligation.Payload)) Directory.Delete(obligation.Payload, true);
+                            break;
+                        default:
+                            throw new InvalidDataException("Unsupported deferred obligation kind.");
+                    }
 
-                await _obligations.CompleteAsync(obligation.Id, cancellationToken).ConfigureAwait(false);
+                    await _obligations.CompleteAsync(obligation.Id, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    await _obligations.RecordFailureAsync(obligation.Id, exception.Message, cancellationToken).ConfigureAwait(false);
+                }
             }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                await _obligations.RecordFailureAsync(obligation.Id, exception.Message, cancellationToken).ConfigureAwait(false);
-            }
+            if (pending.Count < batchSize || attempted.Count == previousCount) return;
         }
     }
 
-    private async Task RecordHistoryAsync(DownloadWork work)
+    private async Task RecordHistoryAsync(DownloadTaskSnapshot completed)
     {
         if (_history is null) return;
-        var completed = work.GetSnapshot();
         try
         {
             await _history.AddAsync(completed, CancellationToken.None).ConfigureAwait(false);
@@ -741,7 +799,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
 
     private static bool IsSafeTaskRoot(string path)
     {
-        if (!Path.IsPathRooted(path)) return false;
+        if (!Path.IsPathFullyQualified(path)) return false;
         var full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var parent = Directory.GetParent(full);
         return parent is not null &&
@@ -751,14 +809,19 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
 
     private static void TryDeleteFile(string path)
     {
-        try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { }
+        try { if (File.Exists(path)) File.Delete(path); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            StartupDiagnosticsAdapter.Warning("Could not remove a temporary download file.", exception);
+        }
     }
 
     private static long? GetTotalBytes(DownloadRequest request)
     {
-        IEnumerable<long> sizes = request.VideoTrack is not null || request.AudioTrack is not null
-            ? new[] { request.VideoTrack?.Size ?? 0, request.AudioTrack?.Size ?? 0 }
-            : request.Media.LegacySegments.Select(segment => segment.Size ?? 0);
+        if (request.FileTrack is { } file) return file.Size;
+        IEnumerable<long> sizes = IsLegacyRequest(request)
+            ? request.Media.LegacySegments.Select(segment => segment.Size ?? 0)
+            : new[] { request.VideoTrack, request.AudioTrack }.OfType<MediaTrack>().Select(track => track.Size ?? 0);
         long total = 0;
         foreach (var size in sizes)
         {
@@ -773,7 +836,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
         try
         {
             var outputDirectory = Path.GetDirectoryName(snapshot.OutputPath);
-            if (string.IsNullOrWhiteSpace(outputDirectory) || !Path.IsPathRooted(snapshot.OutputPath)) return null;
+            if (string.IsNullOrWhiteSpace(outputDirectory) || !Path.IsPathFullyQualified(snapshot.OutputPath)) return null;
             var taskRoot = HttpRangeDownloader.GetTaskRoot(outputDirectory, snapshot.Id);
             var manifestPath = Path.Combine(taskRoot, "task.json");
             if (!File.Exists(manifestPath))
@@ -799,7 +862,10 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
                 })
                 .Where(track => track.Urls.Count > 0)
                 .ToArray();
-            if (tracks.Length == 0) return null;
+            if (tracks.Length != manifest.Tracks.Count || tracks.Any(track => !Enum.IsDefined(track.Type))) return null;
+            var segmentCount = tracks.Count(track => track.Type == TrackType.Segment);
+            if (segmentCount > 0 && segmentCount != tracks.Length) return null;
+            if (tracks.Where(track => track.Type != TrackType.Segment).GroupBy(track => track.Type).Any(group => group.Count() > 1)) return null;
 
             var segmentIndexes = manifest.Tracks
                 .Where(item => item is not null && !string.IsNullOrWhiteSpace(item.TrackId))
@@ -822,7 +888,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
             {
                 Title = string.IsNullOrWhiteSpace(manifest.Title) ? snapshot.Title : manifest.Title!,
                 PageUrl = IsHttpUrl(manifest.PageUrl) ? manifest.PageUrl! : snapshot.PageUrl,
-                Source = ResolverStrategy.PlayUrlResponse,
+                Source = mediaTracks.Any(track => track.Type == TrackType.File) ? ResolverStrategy.DirectFile : ResolverStrategy.PlayUrlResponse,
                 Tracks = mediaTracks,
                 LegacySegments = legacySegments
             };
@@ -883,7 +949,10 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
         if (request.TaskId == Guid.Empty) throw new ArgumentException("The download task ID cannot be empty.", nameof(request));
         ArgumentNullException.ThrowIfNull(request.Media);
         ArgumentNullException.ThrowIfNull(request.Media.LegacySegments);
-        if (string.IsNullOrWhiteSpace(request.OutputDirectory) || !Path.IsPathRooted(request.OutputDirectory)) throw new ArgumentException("The output directory must be absolute.", nameof(request));
+        ArgumentNullException.ThrowIfNull(request.Media.Tracks);
+        ArgumentNullException.ThrowIfNull(request.RetryPolicy);
+        if (request.Media.Tracks.Any(track => track is null)) throw new ArgumentException("The download request contains a null media track.", nameof(request));
+        if (string.IsNullOrWhiteSpace(request.OutputDirectory) || !Path.IsPathFullyQualified(request.OutputDirectory)) throw new ArgumentException("The output directory must be absolute.", nameof(request));
         if (string.IsNullOrWhiteSpace(request.OutputFileName) || request.OutputFileName is "." or ".." || request.OutputFileName.IndexOfAny(['/', '\\', '\0']) >= 0 || Path.GetFileName(request.OutputFileName) != request.OutputFileName) throw new ArgumentException("The output file name must be a single safe file name.", nameof(request));
         if (request.FileTrack is null && request.VideoTrack is null && request.AudioTrack is null && request.Media.LegacySegments.Count == 0) throw new ArgumentException("The download request has no media tracks.", nameof(request));
         ValidateTrack(request.FileTrack, TrackType.File);
@@ -930,6 +999,15 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
         await Task.WhenAll(runs.Select(run => run.RequestStopAsync())).ConfigureAwait(false);
         await Task.WhenAll(runs.Distinct().Select(run => ObserveTaskAsync(run.Task))).ConfigureAwait(false);
         if (_persistence is not null) await _persistence.DisposeAsync().ConfigureAwait(false);
+        foreach (var work in _work.Values)
+        {
+            if (work.GetSnapshot().State is DownloadTaskState.Completed or DownloadTaskState.Cancelled) continue;
+            try { await _reservations.ReleaseAsync(work.Reservation).ConfigureAwait(false); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                StartupDiagnosticsAdapter.Warning("Could not release an idle output reservation.", exception);
+            }
+        }
         _slots.Dispose();
         if (_ownsReservations) _reservations.Dispose();
     }
@@ -957,6 +1035,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
         {
             Request = request;
             Snapshot = snapshot;
+            RunId = snapshot.RunId;
             Reservation = reservation;
         }
 
@@ -1029,7 +1108,6 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
 
     private static class StartupDiagnosticsAdapter
     {
-        public static void Info(string message) => System.Diagnostics.Debug.WriteLine(message);
         public static void Warning(string message, Exception exception) => System.Diagnostics.Debug.WriteLine($"{message} {exception}");
         public static void Error(string message, Exception exception) => System.Diagnostics.Debug.WriteLine($"{message} {exception}");
     }

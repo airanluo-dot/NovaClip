@@ -103,6 +103,7 @@ public sealed class MediaDescriptor
     public string? EpisodeTitle { get; init; }
     public bool IsBangumi { get; init; }
     public ResolverStrategy Source { get; init; }
+    public int? PlayerQualityId { get; init; }
     public IReadOnlyList<QualityOption> QualityOptions { get; init; } = [];
     public IReadOnlyList<CodecOption> CodecOptions { get; init; } = [];
     public IReadOnlyList<MediaTrack> Tracks { get; init; } = [];

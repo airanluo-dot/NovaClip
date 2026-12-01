@@ -45,6 +45,60 @@ public sealed class DownloadRestoreTests
         finally { Directory.Delete(root, true); }
     }
 
+    [Fact]
+    public async Task RestoreFinishesAnAlreadyCommittedOutputAfterStagingWasCleaned()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "NovaClipTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var repository = new SqliteDownloadTaskRepository(Path.Combine(root, "tasks.db"));
+            await repository.InitializeAsync();
+            var snapshot = new DownloadTaskSnapshot
+            {
+                Id = Guid.NewGuid(), Title = "committed", PageUrl = "https://cdn.example/video",
+                OutputPath = Path.Combine(root, "output.mp4"), State = DownloadTaskState.Finalizing,
+                OperationState = DurableOperationState.Committed, RunId = 3,
+                CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
+            };
+            await File.WriteAllBytesAsync(snapshot.OutputPath, [1]);
+            await repository.UpsertAsync(snapshot);
+            using var client = new HttpClient();
+            await using var manager = new DownloadManager(new HttpRangeDownloader(client), repository: repository, history: repository);
+            await manager.RestoreAsync();
+            Assert.Equal(DownloadTaskState.Completed, (await repository.GetAsync(snapshot.Id))?.State);
+            var history = Assert.Single(await ((IHistoryRepository)repository).GetAllAsync());
+            Assert.Equal(snapshot.OutputPath, history.OutputPath);
+            Assert.Equal(snapshot.RunId, history.RunId);
+            Assert.Empty(manager.GetTasks());
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task RestoreReplaysEveryBatchAndAttemptsFailedObligationsOnce()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "NovaClipTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var repository = new SqliteDownloadTaskRepository(Path.Combine(root, "tasks.db"));
+            await repository.InitializeAsync();
+            await repository.EnqueueAsync(DurableObligationKind.TemporaryCleanup, root, null);
+            for (var i = 0; i < 101; i++)
+                await repository.EnqueueAsync(DurableObligationKind.TemporaryCleanup, HttpRangeDownloader.GetTaskRoot(root, Guid.NewGuid()), null);
+
+            using var client = new HttpClient();
+            await using var manager = new DownloadManager(new HttpRangeDownloader(client), repository: repository, obligations: repository);
+            await manager.RestoreAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+            var failure = Assert.Single(await repository.GetPendingAsync(100));
+            Assert.Equal(root, failure.Payload);
+            Assert.Equal(1, failure.Attempts);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     private sealed class DeniedReservation(Guid blocked) : IOutputReservationService
     {
         private readonly OutputReservationService _inner = new();

@@ -64,22 +64,11 @@ public sealed class HttpRangeDownloader : IDownloadEngine
 
         if (tracks.Count == 0) throw new InvalidOperationException("The download request has no media tracks.");
 
-        long totals = 0;
-        foreach (var item in tracks)
-        {
-            var size = item.Track.Size ?? 0;
-            if (size <= 0 || long.MaxValue - totals < size)
-            {
-                totals = 0;
-                break;
-            }
-
-            totals += size;
-        }
-
         var gate = new object();
-        var downloadedByTrack = new Dictionary<string, long>(StringComparer.Ordinal);
-        var trackTasks = tracks.Select(async item =>
+        var received = new long[tracks.Count];
+        var sizes = tracks.Select(item => item.Track.Size is > 0 ? item.Track.Size : null).ToArray();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var trackTasks = tracks.Select(async (item, index) =>
         {
             var type = item.Track.Type == TrackType.File ? DownloadTaskState.DownloadingFile :
                 item.Track.Type == TrackType.Video ? DownloadTaskState.DownloadingVideo : DownloadTaskState.DownloadingAudio;
@@ -87,16 +76,35 @@ public sealed class HttpRangeDownloader : IDownloadEngine
             {
                 lock (gate)
                 {
-                    downloadedByTrack[item.Track.TrackId] = value.DownloadedBytes;
-                    var current = downloadedByTrack.Values.Sum();
-                    progress.Report(new DownloadProgress(request.TaskId, type, current, request.FileTrack is not null ? value.TotalBytes : totals > 0 ? totals : null, value));
+                    received[index] = value.DownloadedBytes;
+                    sizes[index] = value.TotalBytes ?? (item.Track.Size is > 0 ? item.Track.Size : null);
+                    progress.Report(new DownloadProgress(request.TaskId, type, received.Sum(), SumKnownSizes(sizes), value));
                 }
             });
-            var bytes = await DownloadTrackAsync(item.Track, item.Path, request.RetryPolicy, trackProgress, request.RequestHeaders, cancellationToken).ConfigureAwait(false);
-            lock (gate) downloadedByTrack[item.Track.TrackId] = bytes;
+
+            try
+            {
+                await DownloadTrackAsync(item.Track, item.Path, request.RetryPolicy, trackProgress, request.RequestHeaders, stop.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                await stop.CancelAsync().ConfigureAwait(false);
+                throw;
+            }
         });
 
         await Task.WhenAll(trackTasks).ConfigureAwait(false);
+    }
+
+    private static long? SumKnownSizes(IEnumerable<long?> sizes)
+    {
+        long sum = 0;
+        foreach (var size in sizes)
+        {
+            if (!size.HasValue || size.Value > long.MaxValue - sum) return null;
+            sum += size.Value;
+        }
+        return sum;
     }
 
     private async Task DownloadLegacySegmentsAsync(
@@ -106,18 +114,8 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         CancellationToken cancellationToken)
     {
         var completed = 0L;
-        long total = 0;
-        foreach (var segment in request.Media.LegacySegments)
-        {
-            var size = segment.Size ?? 0;
-            if (size <= 0 || long.MaxValue - total < size)
-            {
-                total = 0;
-                break;
-            }
-
-            total += size;
-        }
+        var sizes = request.Media.LegacySegments.Select(segment => segment.Size is > 0 ? segment.Size : null).ToArray();
+        var total = SumKnownSizes(sizes);
 
         for (var index = 0; index < request.Media.LegacySegments.Count; index++)
         {
@@ -133,22 +131,29 @@ public sealed class HttpRangeDownloader : IDownloadEngine
             var segmentPath = Path.Combine(taskRoot, $"segment-{segment.Index:D4}.part");
             var completedBefore = completed;
             var segmentProgress = new InlineProgress<TrackProgress>(value =>
+            {
+                if (value.TotalBytes is long length && sizes[index] != length)
+                {
+                    sizes[index] = length;
+                    total = SumKnownSizes(sizes);
+                }
                 progress.Report(new DownloadProgress(
                     request.TaskId,
                     DownloadTaskState.DownloadingSegments,
                     completedBefore + value.DownloadedBytes,
-                    total > 0 ? total : null,
-                    value)));
+                    total,
+                    value));
+            });
             var bytes = await DownloadTrackAsync(track, segmentPath, request.RetryPolicy, segmentProgress, request.RequestHeaders, cancellationToken).ConfigureAwait(false);
             completed += bytes;
         }
 
         // DURL may contain FLV or independent MP4 containers. Leave every input
         // intact; the manager owns FFmpeg remux and the atomic final output commit.
-        progress.Report(new DownloadProgress(request.TaskId, DownloadTaskState.Finalizing, completed, total > 0 ? total : null));
+        progress.Report(new DownloadProgress(request.TaskId, DownloadTaskState.Finalizing, completed, completed));
     }
 
-    private static async Task WriteTaskManifestAsync(DownloadRequest request, string taskRoot, CancellationToken cancellationToken)
+    internal static async Task WriteTaskManifestAsync(DownloadRequest request, string taskRoot, CancellationToken cancellationToken)
     {
         var manifest = new
         {
@@ -200,20 +205,19 @@ public sealed class HttpRangeDownloader : IDownloadEngine
     {
         ArgumentNullException.ThrowIfNull(track);
         ArgumentNullException.ThrowIfNull(track.Urls);
+        cancellationToken.ThrowIfCancellationRequested();
         if (track.Urls.Count == 0) throw new InvalidOperationException("The media track has no URL candidates.");
-        if (string.IsNullOrWhiteSpace(destinationPath) || !Path.IsPathRooted(destinationPath)) throw new ArgumentException("The destination path must be absolute.", nameof(destinationPath));
+        if (string.IsNullOrWhiteSpace(destinationPath) || !Path.IsPathFullyQualified(destinationPath)) throw new ArgumentException("The destination path must be absolute.", nameof(destinationPath));
         Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? throw new ArgumentException("The destination path must include a directory.", nameof(destinationPath)));
 
-        if (track.Type != TrackType.File && track.Size is long expectedSize && File.Exists(destinationPath))
+        if (track.Type != TrackType.File && track.Size is > 0 && File.Exists(destinationPath))
         {
             var existingLength = new FileInfo(destinationPath).Length;
-            if (existingLength == expectedSize)
+            if (existingLength == track.Size && !File.Exists(GetResumeMetadataPath(destinationPath)))
             {
-                progress?.Report(new TrackProgress(track.Type, existingLength, expectedSize));
+                progress?.Report(new TrackProgress(track.Type, existingLength, track.Size));
                 return existingLength;
             }
-
-            if (existingLength > expectedSize) DeletePartial(destinationPath);
         }
 
         Exception? last = null;
@@ -232,7 +236,12 @@ public sealed class HttpRangeDownloader : IDownloadEngine
                 {
                     var parallel = new ParallelHttpFileDownloader(_httpClient, _deadline.Timeout, Connections, Bandwidth);
                     var result = await parallel.TryDownloadAsync(candidateUri, destinationPath, Connections.Limit, retryPolicy, progress, cancellationToken).ConfigureAwait(false);
-                    if (result is long size) return size;
+                    if (result is long size)
+                    {
+                        if (track.Size is > 0 && size != track.Size)
+                            throw new IOException($"Expected {track.Size} file bytes but received {size}.");
+                        return size;
+                    }
                 }
                 return await _retryExecutor.ExecuteAsync(
                     token => DownloadCandidateAsync(track, candidateUri, candidateIndex, destinationPath, progress, requestHeaders, token),
@@ -262,13 +271,30 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         var existingLength = File.Exists(destinationPath) ? new FileInfo(destinationPath).Length : 0L;
         var metadata = existingLength > 0 ? TryReadResumeMetadata(metadataPath) : null;
 
-        if (existingLength > 0 && (metadata is null || !metadata.HasValidator || metadata.CandidateIndex != candidateIndex || !string.Equals(metadata.Url, url.ToString(), StringComparison.Ordinal)))
+        if (metadata is { HasValidator: true } && metadata.CandidateIndex == candidateIndex &&
+            string.Equals(metadata.Url, url.ToString(), StringComparison.Ordinal) &&
+            (track.Size is not > 0 || existingLength < track.Size) &&
+            (metadata.TotalLength is null || existingLength < metadata.TotalLength))
         {
-            DeletePartial(destinationPath);
-            existingLength = 0;
-            metadata = null;
+            try
+            {
+                return await TransferAsync(track, url, candidateIndex, destinationPath, existingLength, metadata,
+                    progress, requestHeaders, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HttpRequestException exception) when (exception.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.RequestedRangeNotSatisfiable)
+            {
+                // The saved prefix can no longer be validated. Request the whole resource once.
+            }
         }
 
+        return await TransferAsync(track, url, candidateIndex, destinationPath, 0, null,
+            progress, requestHeaders, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<long> TransferAsync(MediaTrack track, Uri url, int candidateIndex, string destinationPath,
+        long existingLength, ResumeMetadata? metadata, IProgress<TrackProgress>? progress,
+        MediaRequestHeaders? requestHeaders, CancellationToken cancellationToken)
+    {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         ApplyRequestHeaders(request, requestHeaders);
         if (existingLength > 0)
@@ -279,10 +305,13 @@ public sealed class HttpRangeDownloader : IDownloadEngine
 
         using var lease = await Connections.AcquireAsync(cancellationToken).ConfigureAwait(false);
         using var response = await _deadline.RunAsync(token => _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token), cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.PartialContent)
+        if (!response.IsSuccessStatusCode)
         {
             throw new HttpRequestException($"HTTP {(int)response.StatusCode} while downloading media.", null, response.StatusCode);
         }
+
+        if (response.Content.Headers.ContentEncoding.Any(value => !value.Equals("identity", StringComparison.OrdinalIgnoreCase)))
+            throw new HttpRequestException("The server returned an encoded representation despite the identity request.", null, HttpStatusCode.PreconditionFailed);
 
         var append = existingLength > 0 && response.StatusCode == HttpStatusCode.PartialContent;
         if (response.StatusCode == HttpStatusCode.PartialContent && !append)
@@ -290,9 +319,14 @@ public sealed class HttpRangeDownloader : IDownloadEngine
             throw new HttpRequestException("The server returned a partial response without a resumable partial file.", null, HttpStatusCode.PreconditionFailed);
         }
 
+        long? totalLength = response.Content.Headers.ContentLength;
         if (append)
         {
-            if (response.Content.Headers.ContentRange?.From != existingLength)
+            var range = response.Content.Headers.ContentRange;
+            totalLength = range?.Length ?? metadata?.TotalLength ?? (track.Size is > 0 ? track.Size : null);
+            if (range is null || !range.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase) ||
+                range.From != existingLength || totalLength is not > 0 || range.To != totalLength - 1 ||
+                (response.Content.Headers.ContentLength is long bodyLength && bodyLength != totalLength - existingLength))
             {
                 throw new HttpRequestException("The server returned a partial response for the wrong byte range.", null, HttpStatusCode.PreconditionFailed);
             }
@@ -304,12 +338,11 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         }
 
         var startingLength = append ? existingLength : 0L;
-        var totalLength = GetTotalLength(response, startingLength);
         if (append && metadata?.TotalLength is > 0 && totalLength is > 0 && totalLength != metadata.TotalLength.Value)
         {
             throw new HttpRequestException("The media resource length changed while resuming.", null, HttpStatusCode.PreconditionFailed);
         }
-        if (track.Size is > 0 && totalLength is > 0 && totalLength != track.Size.Value)
+        if (track.Size is > 0 && totalLength.HasValue && totalLength != track.Size.Value)
         {
             throw new IOException($"Expected {track.Size.Value} media bytes but the response declares {totalLength}.");
         }
@@ -317,32 +350,37 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         var nextMetadata = new ResumeMetadata(
             url.ToString(),
             candidateIndex,
-            response.Headers.ETag?.Tag,
+            response.Headers.ETag?.ToString(),
             response.Content.Headers.LastModified?.ToString("R"),
             totalLength);
-        await WriteResumeMetadataAsync(metadataPath, nextMetadata, cancellationToken).ConfigureAwait(false);
-
         await using var input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         await using var output = new FileStream(destinationPath, append ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.Read, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        // A full response must truncate the old prefix before publishing its new validator.
+        var metadataPath = GetResumeMetadataPath(destinationPath);
+        await WriteResumeMetadataAsync(metadataPath, nextMetadata, cancellationToken).ConfigureAwait(false);
         var buffer = new byte[BufferSize];
         var downloaded = startingLength;
+        var expectedLength = totalLength ?? (track.Size is > 0 ? track.Size : null);
+        progress?.Report(new TrackProgress(track.Type, downloaded, expectedLength));
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         int read;
         while ((read = await _deadline.RunAsync(token => input.ReadAsync(buffer.AsMemory(), token).AsTask(), cancellationToken).ConfigureAwait(false)) > 0)
         {
+            if (expectedLength.HasValue && read > expectedLength.Value - downloaded)
+                throw new InvalidDataException("The server returned more bytes than declared.");
             await Bandwidth.ConsumeAsync(read, cancellationToken).ConfigureAwait(false);
             await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
             downloaded += read;
-            if (track.Size is > 0 && downloaded > track.Size.Value) throw new InvalidDataException("The server returned more bytes than the media track declares.");
             var speed = stopwatch.Elapsed.TotalSeconds > 0 ? (downloaded - startingLength) / stopwatch.Elapsed.TotalSeconds : 0;
             progress?.Report(new TrackProgress(track.Type, downloaded, totalLength, speed));
         }
 
         await output.FlushAsync(cancellationToken).ConfigureAwait(false);
-        if (totalLength is > 0 && downloaded != totalLength) throw new IOException($"Expected {totalLength} bytes but received {downloaded}.");
-        if (track.Size is > 0 && downloaded != track.Size.Value) throw new IOException($"Expected {track.Size.Value} media bytes but received {downloaded}.");
+        if (expectedLength.HasValue && downloaded != expectedLength) throw new IOException($"Expected {expectedLength} bytes but received {downloaded}.");
 
         TryDelete(metadataPath);
+        if (!expectedLength.HasValue)
+            progress?.Report(new TrackProgress(track.Type, downloaded, downloaded));
         return downloaded;
     }
 
@@ -393,46 +431,19 @@ public sealed class HttpRangeDownloader : IDownloadEngine
     private static void ApplyIfRange(HttpRequestMessage request, ResumeMetadata? metadata)
     {
         if (metadata is null) return;
-        if (!string.IsNullOrWhiteSpace(metadata.ETag) && EntityTagHeaderValue.TryParse(metadata.ETag, out var entityTag))
-        {
-            request.Headers.IfRange = new RangeConditionHeaderValue(entityTag);
-        }
+        if (metadata.StrongETag is { } tag)
+            request.Headers.IfRange = new RangeConditionHeaderValue(tag);
         else if (DateTimeOffset.TryParse(metadata.LastModified, out var modified))
-        {
             request.Headers.IfRange = new RangeConditionHeaderValue(modified);
-        }
     }
 
     private static bool ResponseMatchesMetadata(HttpResponseMessage response, ResumeMetadata metadata)
     {
-        if (!metadata.HasValidator) return false;
+        if (metadata.StrongETag is { } tag)
+            return tag.Equals(response.Headers.ETag);
 
-        if (!string.IsNullOrWhiteSpace(metadata.ETag))
-        {
-            if (response.Headers.ETag is not { } etag ||
-                !string.Equals(metadata.ETag, etag.Tag, StringComparison.Ordinal))
-            {
-                return false;
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(metadata.LastModified))
-        {
-            if (response.Content.Headers.LastModified is not { } lastModified ||
-                !DateTimeOffset.TryParse(metadata.LastModified, out var expected) ||
-                lastModified != expected)
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static void DeletePartial(string path)
-    {
-        TryDelete(path);
-        TryDelete(GetResumeMetadataPath(path));
+        return response.Content.Headers.LastModified is { } modified &&
+            DateTimeOffset.TryParse(metadata.LastModified, out var expected) && modified == expected;
     }
 
     private static void TryDelete(string path)
@@ -443,18 +454,12 @@ public sealed class HttpRangeDownloader : IDownloadEngine
     private static void ApplyRequestHeaders(HttpRequestMessage request, MediaRequestHeaders? headers)
     {
         request.Headers.Accept.TryParseAdd("*/*");
+        request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
         if (headers is null) return;
         if (!string.IsNullOrWhiteSpace(headers.Referer) && TryCreateHttpUri(headers.Referer, out var referer)) request.Headers.Referrer = referer;
         if (!string.IsNullOrWhiteSpace(headers.Origin) && headers.Origin.Length <= 4_096 && !ContainsHeaderInjection(headers.Origin) && TryCreateHttpUri(headers.Origin, out _)) request.Headers.TryAddWithoutValidation("Origin", headers.Origin);
         if (!string.IsNullOrWhiteSpace(headers.UserAgent) && headers.UserAgent.Length <= 4_096 && !ContainsHeaderInjection(headers.UserAgent)) request.Headers.UserAgent.TryParseAdd(headers.UserAgent);
-        if (!string.IsNullOrWhiteSpace(headers.Cookie) && headers.Cookie.Length <= 64_000 && !ContainsHeaderInjection(headers.Cookie) && request.RequestUri is { } uri && IsTrustedMediaHost(uri.Host)) request.Headers.TryAddWithoutValidation("Cookie", headers.Cookie);
-    }
-
-    private static long? GetTotalLength(HttpResponseMessage response, long startingLength)
-    {
-        if (response.Content.Headers.ContentRange?.Length is long rangeLength) return rangeLength;
-        if (response.Content.Headers.ContentLength is long contentLength) return startingLength + contentLength;
-        return null;
+        if (!string.IsNullOrWhiteSpace(headers.Cookie) && headers.Cookie.Length <= 64_000 && !ContainsHeaderInjection(headers.Cookie) && request.RequestUri is { Scheme: "https" } uri && IsTrustedMediaHost(uri.Host)) request.Headers.TryAddWithoutValidation("Cookie", headers.Cookie);
     }
 
     private static bool IsTransient(Exception exception) => exception switch
@@ -469,7 +474,7 @@ public sealed class HttpRangeDownloader : IDownloadEngine
 
     private static bool IsFallbackEligible(Exception exception) => exception switch
     {
-        HttpRequestException http => http.StatusCode is null || (int?)http.StatusCode >= 500 || http.StatusCode is HttpStatusCode.RequestTimeout or (HttpStatusCode)429 or HttpStatusCode.Forbidden or HttpStatusCode.PreconditionFailed,
+        HttpRequestException http => http.StatusCode is null || (int?)http.StatusCode >= 500 || http.StatusCode is HttpStatusCode.RequestTimeout or (HttpStatusCode)429 or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone or HttpStatusCode.PreconditionFailed,
         IOException or TimeoutException => true,
         _ => false
     };
@@ -510,7 +515,7 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         if (request.TaskId == Guid.Empty) throw new ArgumentException("The download task ID cannot be empty.", nameof(request));
         ArgumentNullException.ThrowIfNull(request.Media);
         ArgumentNullException.ThrowIfNull(request.Media.LegacySegments);
-        if (string.IsNullOrWhiteSpace(request.OutputDirectory) || !Path.IsPathRooted(request.OutputDirectory)) throw new ArgumentException("The output directory must be an absolute path.", nameof(request));
+        if (string.IsNullOrWhiteSpace(request.OutputDirectory) || !Path.IsPathFullyQualified(request.OutputDirectory)) throw new ArgumentException("The output directory must be an absolute path.", nameof(request));
         if (string.IsNullOrWhiteSpace(request.OutputFileName) || request.OutputFileName is "." or ".." || request.OutputFileName.IndexOfAny(['/', '\\', '\0']) >= 0 || Path.GetFileName(request.OutputFileName) != request.OutputFileName) throw new ArgumentException("The output file name must be a single safe file name.", nameof(request));
         if (request.FileTrack is null && request.VideoTrack is null && request.AudioTrack is null && request.Media.LegacySegments.Count == 0) throw new ArgumentException("The download request has no media tracks.", nameof(request));
         ValidateTrack(request.FileTrack, TrackType.File);
@@ -534,6 +539,11 @@ public sealed class HttpRangeDownloader : IDownloadEngine
 
     private sealed record ResumeMetadata(string Url, int CandidateIndex, string? ETag, string? LastModified, long? TotalLength)
     {
-        public bool HasValidator => !string.IsNullOrWhiteSpace(ETag) || !string.IsNullOrWhiteSpace(LastModified);
+        [System.Text.Json.Serialization.JsonIgnore]
+        public EntityTagHeaderValue? StrongETag => EntityTagHeaderValue.TryParse(ETag, out var tag) &&
+            !tag.IsWeak && tag.Tag != "*" ? tag : null;
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool HasValidator => StrongETag is not null || DateTimeOffset.TryParse(LastModified, out _);
     }
 }

@@ -51,7 +51,6 @@ public sealed class PlayUrlNormalizer : IPlayUrlNormalizer
                 return ResolveResult.Failure(new AppError("RESOLVE_DRM_UNSUPPORTED", "当前视频使用 DRM 保护，暂不支持下载。", "PlayURL explicitly marked the media as DRM protected.", false, "请在 B 站播放器中观看"));
 
             var qualities = ParseQualityOptions(data);
-            var codecs = ParseCodecOptions(data);
             var tracks = new List<MediaTrack>();
             var legacySegments = new List<LegacyMediaSegment>();
             if (data.TryGetProperty("dash", out var dash) && dash.ValueKind == JsonValueKind.Object)
@@ -64,8 +63,15 @@ public sealed class PlayUrlNormalizer : IPlayUrlNormalizer
                 var index = 0;
                 foreach (var segment in durl.EnumerateArray())
                 {
-                    var urls = ParseUrls(segment, "url");
-                    if (urls.Count > 0) legacySegments.Add(new LegacyMediaSegment(index++, urls, GetInt64(segment, "size") is long size && size > 0 ? size : null, GetDouble(segment, "length") is double length && length > 0 ? length / 1000 : null));
+                    var urls = ParseUrls(segment, "url", "backup_url", "backupUrl");
+                    if (urls.Count == 0)
+                    {
+                        // DURL entries are sequential parts of one file. Returning a
+                        // subset lets the remux succeed with missing footage.
+                        legacySegments.Clear();
+                        break;
+                    }
+                    legacySegments.Add(new LegacyMediaSegment(index++, urls, GetInt64(segment, "size") is long size && size > 0 ? size : null, GetDouble(segment, "length") is double length && length > 0 ? length / 1000 : null));
                 }
             }
 
@@ -85,8 +91,12 @@ public sealed class PlayUrlNormalizer : IPlayUrlNormalizer
                 EpisodeTitle = context.EpisodeTitle,
                 IsBangumi = context.IsBangumi,
                 Source = context.Source,
+                PlayerQualityId = GetInt32(data, "quality"),
                 QualityOptions = qualities,
-                CodecOptions = codecs,
+                CodecOptions = tracks.Where(track => track.Type == TrackType.Video && track.CodecId.HasValue)
+                    .DistinctBy(track => track.CodecId)
+                    .Select(track => new CodecOption(track.CodecId!.Value, CodecName(track.CodecId) ?? track.Codec ?? "Auto"))
+                    .ToArray(),
                 Tracks = tracks,
                 LegacySegments = legacySegments
             };
@@ -123,19 +133,19 @@ public sealed class PlayUrlNormalizer : IPlayUrlNormalizer
         foreach (var item in array.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) continue;
-            var urls = ParseUrls(item, "base_url", "baseUrl");
-            var backupUrls = ParseUrls(item, "backup_url", "backupUrl");
-            urls = urls.Concat(backupUrls).GroupBy(candidate => candidate.Url, StringComparer.Ordinal).Select(group => group.First()).ToList();
+            var urls = ParseUrls(item, "base_url", "baseUrl", "backup_url", "backupUrl");
             if (urls.Count == 0) continue;
             var quality = GetInt32(item, "id") ?? GetInt32(item, "quality");
-            var codecId = GetInt32(item, "codecs") ?? GetInt32(item, "codecid");
+            var codec = GetString(item, "codecs") ?? GetString(item, "codec");
+            var codecId = GetInt32(item, "codecid") ?? GetInt32(item, "codecs") ??
+                (type == TrackType.Video ? VideoCodecId(codec) : null);
             tracks.Add(new MediaTrack
             {
                 Type = type,
                 TrackId = $"{type.ToString().ToLowerInvariant()}-{quality?.ToString(CultureInfo.InvariantCulture) ?? index.ToString(CultureInfo.InvariantCulture)}-{codecId?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}",
                 QualityId = quality,
                 CodecId = codecId,
-                Codec = GetString(item, "codecs") ?? GetString(item, "codec") ?? CodecName(codecId),
+                Codec = codec ?? CodecName(codecId),
                 Size = GetInt64(item, "size") is long size && size > 0 ? size : null,
                 DurationSeconds = GetDouble(item, "duration") is double duration && duration > 0 ? duration / 1000 : null,
                 Urls = urls
@@ -159,31 +169,43 @@ public sealed class PlayUrlNormalizer : IPlayUrlNormalizer
                 }
             }
         }
-        return urls;
+        return urls.DistinctBy(candidate => candidate.Url, StringComparer.Ordinal).ToList();
     }
 
     private static QualityOption[] ParseQualityOptions(JsonElement data)
     {
-        var ids = data.TryGetProperty("accept_quality", out var quality) && quality.ValueKind == JsonValueKind.Array ? quality.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out _)).Select(item => item.GetInt32()).ToArray() : [];
-        var descriptions = data.TryGetProperty("accept_description", out var description) && description.ValueKind == JsonValueKind.Array ? description.EnumerateArray().Select(item => item.ValueKind == JsonValueKind.String ? item.GetString() ?? "未知清晰度" : "未知清晰度").ToArray() : [];
+        Dictionary<int, string?> labels = [];
+        var descriptions = data.TryGetProperty("accept_description", out var description) && description.ValueKind == JsonValueKind.Array
+            ? description.EnumerateArray().ToArray() : [];
+        if (data.TryGetProperty("accept_quality", out var quality) && quality.ValueKind == JsonValueKind.Array)
+        {
+            var index = 0;
+            foreach (var item in quality.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out var id))
+                    labels.TryAdd(id, index < descriptions.Length && descriptions[index].ValueKind == JsonValueKind.String
+                        ? descriptions[index].GetString() : null);
+                index++;
+            }
+        }
         if (data.TryGetProperty("support_formats", out var formats) && formats.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in formats.EnumerateArray())
             {
-                if (item.ValueKind != JsonValueKind.Object) continue;
-                var id = GetInt32(item, "quality");
-                if (id is null || ids.Contains(id.Value)) continue;
-                ids = [.. ids, id.Value];
-                descriptions = [.. descriptions, GetString(item, "new_description") ?? GetString(item, "display_desc") ?? "未知清晰度"];
+                if (GetInt32(item, "quality") is not int id || labels.GetValueOrDefault(id) is not null) continue;
+                labels[id] = GetString(item, "new_description") ?? GetString(item, "display_desc");
             }
         }
-        return ids.Select((id, index) => new QualityOption(id, index < descriptions.Length ? descriptions[index] : QualityLabel(id))).ToArray();
+        return labels.Select(pair => new QualityOption(pair.Key, pair.Value ?? QualityLabel(pair.Key))).ToArray();
     }
 
-    private static CodecOption[] ParseCodecOptions(JsonElement data)
+    private static int? VideoCodecId(string? codec)
     {
-        if (!data.TryGetProperty("support_formats", out var formats) || formats.ValueKind != JsonValueKind.Array) return [];
-        return formats.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.Object).Select(item => new CodecOption(GetInt32(item, "new_id") ?? GetInt32(item, "quality") ?? 0, GetString(item, "codecs") ?? GetString(item, "format") ?? "Auto")).Where(item => item.Id != 0).DistinctBy(item => item.Id).ToArray();
+        if (codec is null) return null;
+        if (codec.StartsWith("avc", StringComparison.OrdinalIgnoreCase)) return 7;
+        if (codec.StartsWith("hev", StringComparison.OrdinalIgnoreCase) || codec.StartsWith("hvc", StringComparison.OrdinalIgnoreCase)) return 12;
+        if (codec.StartsWith("av01", StringComparison.OrdinalIgnoreCase) || codec.StartsWith("av1", StringComparison.OrdinalIgnoreCase)) return 13;
+        return null;
     }
 
     private static AppError ToError(long code, string? message) => code switch

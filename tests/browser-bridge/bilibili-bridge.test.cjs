@@ -429,3 +429,29 @@ test("BV payload casing identifies different videos while the BV prefix remains 
   assert.equal(h.media().at(-1).payload.cid, 202);
   assert.equal(h.media().at(-1).payload.source, "apiFallback");
 });
+
+test("an original bootstrap object cannot be rebound when the same route returns with a new CID", async () => {
+  const h = harness({ state: state(), playinfo: playback(null, "https://media.example.test/first-part"), fetch: async () => playback(202) });
+  h.history.pushState({}, "", "/video/BV1NEXT");
+  h.history.pushState({}, "", "/video/BV1CURRENT");
+  h.window.__INITIAL_STATE__ = state("BV1CURRENT", [{ page: 1, cid: 202 }]);
+  await h.window.__novaClipProbeMedia();
+  assert.equal(h.media().at(-1).payload.source, "apiFallback");
+  assert.equal(h.media().at(-1).payload.cid, 202);
+});
+
+test("a same-route history change does not disable later playback event probes", async () => {
+  const h = harness({ state: state() });
+  h.event("playing", { target: { tagName: "VIDEO" } });
+  h.history.replaceState({}, "", "?from=search");
+  await h.flush();
+  h.window.__playinfo__ = playback(101);
+  h.event("playing", { target: { tagName: "VIDEO" } });
+  await h.flush(0);
+  assert.equal(h.media().at(-1)?.payload.source, "pageData");
+});
+
+test("string DRM markers on a wrapper survive selecting its nested playback data", () => {
+  const h = harness({ state: state(), hydrate: { is_drm: "true", videoInfo: playback(101).data } });
+  assert.equal(h.media()[0].payload.playUrl.data.is_drm, true);
+});

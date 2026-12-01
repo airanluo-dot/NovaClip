@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -14,7 +15,7 @@ public sealed class GitHubReleaseUpdateService : IUpdateService, IDisposable
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private readonly string _repository;
-    private readonly bool _hasAuthentication;
+    private readonly AuthenticationHeaderValue? _authorization;
     private int _disposed;
 
     public GitHubReleaseUpdateService(
@@ -25,16 +26,9 @@ public sealed class GitHubReleaseUpdateService : IUpdateService, IDisposable
         _httpClient = httpClient ?? new HttpClient();
         _ownsHttpClient = httpClient is null;
         _repository = IsValidRepository(repository) ? repository : DefaultRepository;
-        _hasAuthentication = !string.IsNullOrWhiteSpace(token) && token!.IndexOfAny(['\r', '\n']) < 0;
-
-        if (_httpClient.DefaultRequestHeaders.UserAgent.Count == 0)
+        if (!string.IsNullOrWhiteSpace(token) && token.IndexOfAny(['\r', '\n']) < 0)
         {
-            _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("NovaClip", "1.0"));
-        }
-        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
-        if (_hasAuthentication)
-        {
-            _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token!.Trim());
+            _authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
         }
     }
 
@@ -44,36 +38,57 @@ public sealed class GitHubReleaseUpdateService : IUpdateService, IDisposable
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
-        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/" + _repository + "/releases?per_page=20");
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-
-        if (response.StatusCode == HttpStatusCode.NotFound && !_hasAuthentication)
-        {
-            throw new InvalidOperationException("GitHub 更新源不存在或不可访问，请确认仓库地址和访问权限。");
-        }
-
-        response.EnsureSuccessStatusCode();
-        if (response.Content.Headers.ContentLength is > MaxReleaseResponseBytes)
-        {
-            throw new InvalidDataException("GitHub release response was unexpectedly large.");
-        }
-
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        var releaseJson = await ReadBoundedAsync(stream, MaxReleaseResponseBytes, cancellationToken).ConfigureAwait(false);
-        using var document = JsonDocument.Parse(releaseJson);
-        if (document.RootElement.ValueKind != JsonValueKind.Array) throw new InvalidDataException("GitHub release response was not an array.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_httpClient.Timeout);
+        cancellationToken = timeout.Token;
         if (!SemanticVersion.TryParse(currentVersion, out var current)) return null;
-
         AppUpdateInfo? newest = null;
-        foreach (var release in document.RootElement.EnumerateArray())
+        var page = 1;
+        while (true)
+        {
+            timeout.CancelAfter(_httpClient.Timeout);
+            var releasesUri = new Uri("https://api.github.com/repos/" + _repository + "/releases?per_page=20&page=" +
+                page.ToString(CultureInfo.InvariantCulture));
+            using var request = CreateRequest(releasesUri);
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+            using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.NotFound && _authorization is null)
+            {
+                throw new InvalidOperationException("GitHub 更新源不存在或不可访问，请确认仓库地址和访问权限。");
+            }
+
+            response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength is > MaxReleaseResponseBytes)
+                throw new InvalidDataException("GitHub release response was unexpectedly large.");
+
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            var releaseJson = await ReadBoundedAsync(stream, MaxReleaseResponseBytes, cancellationToken).ConfigureAwait(false);
+            using var document = JsonDocument.Parse(releaseJson);
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("GitHub release response was not an array.");
+            newest = SelectNewestRelease(document.RootElement, current, channel, newest);
+
+            if (!response.Headers.TryGetValues("Link", out var links) ||
+                !links.Any(value => value.Contains("rel=\"next\"", StringComparison.OrdinalIgnoreCase))) return newest;
+            page++;
+        }
+    }
+
+    private static AppUpdateInfo? SelectNewestRelease(
+        JsonElement releases,
+        SemanticVersion current,
+        UpdateChannel channel,
+        AppUpdateInfo? newest)
+    {
+        foreach (var release in releases.EnumerateArray())
         {
             if (release.ValueKind != JsonValueKind.Object) continue;
             if (release.TryGetProperty("draft", out var draftProperty) && draftProperty.ValueKind == JsonValueKind.True) continue;
             var prerelease = release.TryGetProperty("prerelease", out var preProperty) && preProperty.ValueKind == JsonValueKind.True;
-            if (channel == UpdateChannel.Stable && prerelease) continue;
             var tag = release.TryGetProperty("tag_name", out var tagProperty) && tagProperty.ValueKind == JsonValueKind.String ? tagProperty.GetString() : null;
-            if (!SemanticVersion.TryParse(tag, out var candidateVersion) || candidateVersion.CompareTo(current) <= 0) continue;
+            if (!SemanticVersion.TryParse(tag, out var candidateVersion) || candidateVersion <= current) continue;
+            prerelease |= candidateVersion.PreRelease is not null;
+            if (channel == UpdateChannel.Stable && prerelease) continue;
 
             var assets = release.TryGetProperty("assets", out var assetArray) && assetArray.ValueKind == JsonValueKind.Array
                 ? assetArray.EnumerateArray().Select(ParseAsset).Where(asset => asset is not null).Cast<AppUpdateAsset>().ToArray()
@@ -126,7 +141,10 @@ public sealed class GitHubReleaseUpdateService : IUpdateService, IDisposable
 
         Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? ".");
         var temporaryPath = destinationPath + "." + Guid.NewGuid().ToString("N") + ".download";
-        using var request = new HttpRequestMessage(HttpMethod.Get, assetUri);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_httpClient.Timeout);
+        cancellationToken = timeout.Token;
+        using var request = CreateRequest(assetUri);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
         try
         {
@@ -155,6 +173,7 @@ public sealed class GitHubReleaseUpdateService : IUpdateService, IDisposable
                 await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
                 hash.AppendData(buffer, 0, read);
                 received += read;
+                timeout.CancelAfter(_httpClient.Timeout);
                 progress?.Report(Math.Min(1, (double)received / declaredSize));
             }
 
@@ -218,25 +237,38 @@ public sealed class GitHubReleaseUpdateService : IUpdateService, IDisposable
                 : null;
         var contentType = element.TryGetProperty("content_type", out var type) && type.ValueKind == JsonValueKind.String ? type.GetString() : null;
         var digestValue = element.TryGetProperty("digest", out var digest) && digest.ValueKind == JsonValueKind.String ? digest.GetString() : null;
-        return string.IsNullOrWhiteSpace(nameValue) || string.IsNullOrWhiteSpace(urlValue) || Path.GetFileName(nameValue) != nameValue || nameValue.IndexOfAny(['/', '\\', '\0']) >= 0
+        return sizeValue is null || ParseSha256Digest(digestValue) is null || string.IsNullOrWhiteSpace(nameValue) || string.IsNullOrWhiteSpace(urlValue) || Path.GetFileName(nameValue) != nameValue || nameValue.IndexOfAny(['/', '\\', '\0']) >= 0
             ? null
             : new AppUpdateAsset(nameValue!, urlValue!, sizeValue, contentType, digestValue);
+    }
+
+    private HttpRequestMessage CreateRequest(Uri uri)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        if (_httpClient.DefaultRequestHeaders.UserAgent.Count == 0)
+            request.Headers.UserAgent.Add(new ProductInfoHeaderValue("NovaClip", "1.0"));
+        if (uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+            if (_authorization is not null) request.Headers.Authorization = _authorization;
+        }
+        return request;
     }
 
     private static bool IsValidRepository(string value)
     {
         if (string.IsNullOrWhiteSpace(value)) return false;
-        var parts = value.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var parts = value.Split('/');
         return parts.Length == 2 && parts.All(IsSafeRepositoryPart);
     }
 
-    private static bool IsSafeRepositoryPart(string value) => value.All(character => char.IsLetterOrDigit(character) || character is '-' or '_' or '.');
+    private static bool IsSafeRepositoryPart(string value) => value.Length > 0 && value is not ("." or "..") && value.All(character => char.IsLetterOrDigit(character) || character is '-' or '_' or '.');
 
     private static bool IsTrustedGithubUri(Uri uri) =>
         uri.IsAbsoluteUri &&
         uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
         (uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase) || uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)) &&
-        string.IsNullOrEmpty(uri.UserInfo);
+        uri.IsDefaultPort && string.IsNullOrEmpty(uri.UserInfo);
 
     private static async Task<byte[]> ReadBoundedAsync(Stream stream, int maximumBytes, CancellationToken cancellationToken)
     {

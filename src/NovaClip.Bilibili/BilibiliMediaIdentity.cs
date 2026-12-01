@@ -72,7 +72,7 @@ public static class BilibiliMediaIdentity
     {
         if (!Uri.TryCreate(left, UriKind.Absolute, out var leftUri) || !Uri.TryCreate(right, UriKind.Absolute, out var rightUri)) return false;
         return leftUri.Scheme.Equals(rightUri.Scheme, StringComparison.OrdinalIgnoreCase) &&
-            leftUri.Host.Equals(rightUri.Host, StringComparison.OrdinalIgnoreCase) &&
+            leftUri.Host.Equals(rightUri.Host, StringComparison.OrdinalIgnoreCase) && leftUri.Port == rightUri.Port &&
             leftUri.AbsolutePath.TrimEnd('/').Equals(rightUri.AbsolutePath.TrimEnd('/'), StringComparison.Ordinal) &&
             FromUri(leftUri, 0).PageNumber == FromUri(rightUri, 0).PageNumber;
     }

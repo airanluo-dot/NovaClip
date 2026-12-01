@@ -87,11 +87,10 @@ public static class AppServices
                 Settings,
                 CurrentVersion,
                 IsPortableInstall,
-                PrepareForUpdateAsync,
                 () =>
                 {
                     var window = App.MainWindow ?? throw new InvalidOperationException("UPDATE_WINDOW_UNAVAILABLE");
-                    if (!window.DispatcherQueue.TryEnqueue(window.Close))
+                    if (!window.DispatcherQueue.TryEnqueue(window.RequestShutdown))
                         throw new InvalidOperationException("UPDATE_SHUTDOWN_DISPATCH_FAILED");
                 });
             SettingsCoordinator = new SettingsApplicationCoordinator(Settings, Downloads, Downloader.Connections, Downloader.Bandwidth);
@@ -117,13 +116,6 @@ public static class AppServices
         _backgroundUpdateCheckTask = UpdateCoordinator.CheckSilentlyAsync();
     }
 
-    public static async Task PrepareForUpdateAsync(CancellationToken cancellationToken = default)
-    {
-        Interlocked.Exchange(ref _shutdownRequested, 1);
-        if (!IsInitialized || Downloads is null) return;
-        await Downloads.ShutdownAsync(TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
-    }
-
     public static void BeginShutdown()
     {
         _shutdownTask ??= ShutdownAsyncCore();
@@ -140,8 +132,6 @@ public static class AppServices
             try { UpdateCoordinator?.Stop(); } catch (Exception exception) { StartupDiagnostics.Warning("Update check cancellation failed.", exception); }
             if (Downloads is not null)
             {
-                try { await Downloads.ShutdownAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false); }
-                catch (Exception exception) { StartupDiagnostics.Warning("Download shutdown did not complete within the grace period.", exception); }
                 try { await Downloads.DisposeAsync().ConfigureAwait(false); }
                 catch (Exception exception) { StartupDiagnostics.Warning("Download service disposal failed.", exception); }
             }

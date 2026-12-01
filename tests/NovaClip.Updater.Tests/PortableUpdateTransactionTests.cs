@@ -69,6 +69,59 @@ public sealed class PortableUpdateTransactionTests
         }
     }
 
+    [Fact]
+    public void EncounteringDirectoryConflictLeavesExistingInstallationIntact()
+    {
+        var root = CreateRoot();
+        try
+        {
+            var source = Directory.CreateDirectory(Path.Combine(root, "source")).FullName;
+            var target = Directory.CreateDirectory(Path.Combine(root, "target")).FullName;
+            WritePackage(target, "old", includeStaleFile: false);
+            WritePackage(source, "new", includeStaleFile: true);
+            Directory.CreateDirectory(Path.Combine(target, "old.dll"));
+
+            Assert.Throws<InvalidDataException>(() => PortableUpdateTransaction.Begin(source, target));
+
+            Assert.Equal("old-NovaClip.exe", File.ReadAllText(Path.Combine(target, "NovaClip.exe")));
+            Assert.True(Directory.Exists(Path.Combine(target, "old.dll")));
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Theory]
+    [InlineData("RolledBack")]
+    [InlineData("Preparing")]
+    public void RecoveryPreservesNewFilesWhenTheJournalHasNoChangesToUndo(string state)
+    {
+        var root = CreateRoot();
+        try
+        {
+            var source = Directory.CreateDirectory(Path.Combine(root, "source")).FullName;
+            var target = Directory.CreateDirectory(Path.Combine(root, "target")).FullName;
+            WritePackage(target, "old", includeStaleFile: false);
+            WritePackage(source, "new", includeStaleFile: false);
+
+            var stateRoot = Directory.CreateDirectory(Path.Combine(root, ".novaclip-update")).FullName;
+            var backupRoot = Directory.CreateDirectory(Path.Combine(stateRoot, "backup-" + Guid.NewGuid().ToString("N"))).FullName;
+            var journalPath = Path.Combine(stateRoot, "transaction-completed.json");
+            string[] touched = ["extra.txt"];
+            File.WriteAllText(journalPath, JsonSerializer.Serialize(new
+            {
+                target, backupRoot, state, touched,
+                existing = Array.Empty<string>(), backedUp = Array.Empty<string>()
+            }));
+            File.WriteAllText(Path.Combine(target, "extra.txt"), "created after snapshot");
+
+            PortableUpdateTransaction.Begin(source, target).Commit();
+
+            Assert.Equal("created after snapshot", File.ReadAllText(Path.Combine(target, "extra.txt")));
+            Assert.False(File.Exists(journalPath));
+            Assert.False(Directory.Exists(backupRoot));
+        }
+        finally { DeleteRoot(root); }
+    }
+
     private static void WritePackage(string directory, string prefix, bool includeStaleFile)
     {
         var files = new List<(string Name, string Content)>

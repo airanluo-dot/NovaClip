@@ -25,7 +25,7 @@ internal static class AdaptiveDownloadScheduler
         var previous = completedBytes();
         try
         {
-            while (workers.Count < maximum && Volatile.Read(ref next) < count - 1 && !workers.Any(task => task.IsFaulted))
+            while (workers.Count < maximum && Volatile.Read(ref next) < count - 1 && workers.All(task => !task.IsCompleted))
             {
                 await Task.Delay(150, cancellationToken).ConfigureAwait(false);
                 var current = completedBytes();

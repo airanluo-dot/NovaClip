@@ -32,6 +32,7 @@ public sealed partial class BrowserPage : Page, IDisposable
     private Task? _externalLaunchTask;
     private bool _webViewRecoveryRequested;
     private Task? _initializationTask;
+    private bool _webViewReady;
     private Uri? _pendingNavigationUri;
     private bool _isLoading;
     private ulong _activeNavigationId;
@@ -129,6 +130,7 @@ public sealed partial class BrowserPage : Page, IDisposable
                 throw;
             }
 
+            if (_closed) return;
             StartupDiagnostics.Info("WebView2.EnvironmentReady");
             StartupDiagnostics.Info("WebView2.Ready");
             StartupDiagnostics.Info("WebView2.ControlInitializing");
@@ -137,6 +139,15 @@ public sealed partial class BrowserPage : Page, IDisposable
             StartupDiagnostics.Info("WebView2.ControlReady");
 
             var core = BrowserWebView.CoreWebView2;
+            var bridgePath = Path.Combine(AppContext.BaseDirectory, "assets", "js", "bilibili-bridge.js");
+            if (File.Exists(bridgePath))
+            {
+                var bridge = await File.ReadAllTextAsync(bridgePath);
+                if (_closed) return;
+                await core.AddScriptToExecuteOnDocumentCreatedAsync(bridge);
+            }
+
+            if (_closed) return;
             core.NewWindowRequested += Core_NewWindowRequested;
             core.NavigationStarting += Core_NavigationStarting;
             core.NavigationCompleted += Core_NavigationCompleted;
@@ -146,13 +157,7 @@ public sealed partial class BrowserPage : Page, IDisposable
             core.ProcessFailed += Core_ProcessFailed;
             core.WebMessageReceived += Core_WebMessageReceived;
             core.WebResourceResponseReceived += Core_WebResourceResponseReceived;
-
-            var bridgePath = Path.Combine(AppContext.BaseDirectory, "assets", "js", "bilibili-bridge.js");
-            if (File.Exists(bridgePath))
-            {
-                var bridge = await File.ReadAllTextAsync(bridgePath);
-                await core.AddScriptToExecuteOnDocumentCreatedAsync(bridge);
-            }
+            _webViewReady = true;
 
             var initialUri = _pendingNavigationUri ?? (
                 string.Equals(AppServices.Settings.BrowserStartup, "LastPage", StringComparison.OrdinalIgnoreCase) &&
@@ -290,6 +295,7 @@ public sealed partial class BrowserPage : Page, IDisposable
         var generation = _mediaSession.UpdatePageContext(new PageIdentity(sender.Source, null, null, null, null, 0));
         if (generation != previousGeneration)
         {
+            if (!args.IsNewDocument && _navigationTargetUri is null) PersistLastPage(sender.Source);
             ScheduleDetectionSettlement();
             _ = ProbePageMediaAsync(sender);
         }
@@ -487,7 +493,9 @@ public sealed partial class BrowserPage : Page, IDisposable
         }
         if (ReferenceEquals(_displayedMedia, media)) return;
         var previousTracks = _displayedMedia?.Tracks.Where(track => track.Type == TrackType.Video).ToArray();
-        var previousSelection = _displayedMedia?.Cid == media.Cid && previousTracks is not null &&
+        var followPlayerChange = AppServices.Settings.DefaultQuality == "Player" &&
+            _displayedMedia?.PlayerQualityId != media.PlayerQualityId;
+        var previousSelection = !followPlayerChange && _displayedMedia?.Cid == media.Cid && previousTracks is not null &&
             QualityCombo.SelectedIndex >= 0 && QualityCombo.SelectedIndex < previousTracks.Length
                 ? previousTracks[QualityCombo.SelectedIndex] : null;
         _displayedMedia = media;
@@ -504,7 +512,8 @@ public sealed partial class BrowserPage : Page, IDisposable
 
         var preferred = previousSelection is null ? null : videoTracks.FirstOrDefault(track =>
             track.QualityId == previousSelection.QualityId && track.Codec == previousSelection.Codec);
-        preferred ??= SelectVideoTrack(videoTracks);
+        preferred ??= BrowserTrackSelection.Select(videoTracks, AppServices.Settings.DefaultCodec,
+            AppServices.Settings.DefaultQuality, media.PlayerQualityId);
         if (preferred is not null)
         {
             QualityCombo.SelectedIndex = videoTracks.IndexOf(preferred);
@@ -523,37 +532,6 @@ public sealed partial class BrowserPage : Page, IDisposable
             media.LegacySegments.Count > 0;
         MediaDetails.Visibility = Visibility.Visible;
         StartupDiagnostics.Info("MediaDetection.Ready");
-    }
-
-    private static MediaTrack? SelectVideoTrack(List<MediaTrack> tracks)
-    {
-        if (tracks.Count == 0) return null;
-
-        var codec = AppServices.Settings.DefaultCodec;
-        IReadOnlyList<MediaTrack> filtered = codec.Equals("Auto", StringComparison.OrdinalIgnoreCase)
-            ? tracks
-            : tracks.Where(track =>
-                (track.Codec ?? string.Empty).Contains(codec, StringComparison.OrdinalIgnoreCase)).ToArray();
-        if (filtered.Count == 0) filtered = tracks;
-
-        var quality = AppServices.Settings.DefaultQuality;
-        if (quality.Equals("Highest", StringComparison.OrdinalIgnoreCase))
-        {
-            return filtered.OrderByDescending(track => track.QualityId ?? 0).First();
-        }
-
-        var requested = quality.ToUpperInvariant() switch
-        {
-            "1080P" => 80, "720P" => 64, "480P" => 32, "360P" => 16,
-            _ => int.TryParse(quality, CultureInfo.InvariantCulture, out var id) ? id : 0
-        };
-        if (requested > 0)
-        {
-            return filtered.OrderBy(track =>
-                Math.Abs((track.QualityId ?? 0) - requested)).First();
-        }
-
-        return filtered[0];
     }
 
     private async void AddDownloadButton_Click(object sender, RoutedEventArgs e)
@@ -606,17 +584,17 @@ public sealed partial class BrowserPage : Page, IDisposable
 
     private void AddressBox_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == global::Windows.System.VirtualKey.Enter &&
-            _urlResolver.TryResolve(AddressBox.Text, out var uri))
+        if (e.Key == global::Windows.System.VirtualKey.Enter)
         {
-            Navigate(uri);
+            NavigateAddress(AddressBox.Text);
             e.Handled = true;
         }
     }
 
     private void Navigate(Uri uri)
     {
-        if (BrowserWebView.CoreWebView2 is null)
+        if (_closed) return;
+        if (!_webViewReady || BrowserWebView.CoreWebView2 is null)
         {
             _pendingNavigationUri = uri;
             return;
@@ -649,14 +627,7 @@ public sealed partial class BrowserPage : Page, IDisposable
         var uri = _pendingExternalUri;
         _pendingExternalUri = null;
         BrowserInfoBar.IsOpen = false;
-        try
-        {
-            await global::Windows.System.Launcher.LaunchUriAsync(uri);
-        }
-        catch (Exception exception)
-        {
-            ShowError("BROWSER_EXTERNAL_LAUNCH_FAILED", exception.Message);
-        }
+        await LaunchExternalAsync(uri);
     }
 
     private void SetLoading(bool value)
@@ -692,7 +663,7 @@ public sealed partial class BrowserPage : Page, IDisposable
         BrowserInfoBar.Message = _text.GetString("Browser_ExternalBlocked");
         BrowserInfoBar.IsOpen = true;
         InfoActionButton.Visibility = Visibility.Visible;
-        InfoActionButton.Content = _text.GetString("Browser_OpenExternal");
+        InfoActionButton.Content = _text.GetString("Browser_OpenExternal/Content");
     }
 
     private void ShowInfo(string message)
@@ -737,8 +708,8 @@ public sealed partial class BrowserPage : Page, IDisposable
             }
             else
             {
-                _initializationTask = null;
-                await InitializeWebViewAsync();
+                _initializationTask = InitializeWebViewAsync();
+                await _initializationTask;
             }
 
             BrowserInfoBar.IsOpen = false;
@@ -746,6 +717,7 @@ public sealed partial class BrowserPage : Page, IDisposable
         }
         catch (Exception exception)
         {
+            if (_initializationTask?.IsFaulted == true) _initializationTask = null;
             ShowError("WEBVIEW_RECOVERY_FAILED", exception.Message);
         }
     }

@@ -75,13 +75,24 @@ public sealed partial class HistoryPage : Page
         {
             StartupDiagnostics.Warning("History could not be loaded.", exception);
             _hasMore = false;
-            if (_items.Count == 0) HistoryList.ItemsSource = Array.Empty<DownloadTaskSnapshot>();
+            HistoryInfoBar.Severity = InfoBarSeverity.Error;
+            HistoryInfoBar.Message = new LocalizationService().GetString("History_LoadFailed");
+            RetryHistoryButton.Visibility = Visibility.Visible;
+            HistoryInfoBar.IsOpen = true;
         }
         finally
         {
             _loading = false;
             EmptyState.Visibility = _items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
+    }
+
+    private async void RetryHistory_Click(object sender, RoutedEventArgs e)
+    {
+        _hasMore = true;
+        RetryHistoryButton.Visibility = Visibility.Collapsed;
+        HistoryInfoBar.IsOpen = false;
+        await LoadNextPageAsync();
     }
 
     private async void HistoryList_ItemClick(object sender, ItemClickEventArgs e)

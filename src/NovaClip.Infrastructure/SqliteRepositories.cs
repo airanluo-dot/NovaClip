@@ -30,150 +30,164 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
         }.ToString();
     }
 
-    public async Task InitializeAsync(CancellationToken cancellationToken = default)
-    {
-        var backupCreated = TryCreateBackup();
-        try
+    public Task InitializeAsync(CancellationToken cancellationToken = default) =>
+        ExecuteWriteAsync(async token =>
         {
-            await InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception firstFailure)
-        {
-            if (!backupCreated || !TryRestoreBackup()) throw;
             try
             {
-                await InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
+                var database = new FileInfo(_databasePath);
+                if ((!database.Exists || database.Length == 0) && File.Exists(_backupPath))
+                    throw new InvalidDataException("The NovaClip database is missing or empty.");
+                await InitializeSchemaAsync(token).ConfigureAwait(false);
+                try
+                {
+                    CopyDatabase(_databasePath, _backupPath, restoring: false);
+                }
+                catch (Exception exception) when ((exception is IOException or UnauthorizedAccessException or SqliteException) && !IsCorruption(exception))
+                {
+                    System.Diagnostics.Debug.WriteLine($"NovaClip database backup could not be refreshed: {exception.Message}");
+                }
             }
-            catch (Exception retryFailure)
+            catch (Exception failure) when (IsCorruption(failure) && File.Exists(_backupPath))
             {
-                throw new InvalidDataException(
-                    "The NovaClip database could not be initialized or recovered from its backup.",
-                    new AggregateException(firstFailure, retryFailure));
+                token.ThrowIfCancellationRequested();
+                CopyDatabase(_backupPath, _databasePath, restoring: true);
+                await InitializeSchemaAsync(token).ConfigureAwait(false);
             }
-        }
-    }
+        }, cancellationToken);
 
-    private async Task InitializeSchemaAsync(CancellationToken cancellationToken = default)
+    private static bool IsCorruption(Exception failure) =>
+        failure is InvalidDataException or SqliteException { SqliteErrorCode: 11 or 26 };
+
+    private async Task InitializeSchemaAsync(CancellationToken token)
     {
-        await ExecuteWriteAsync(async token =>
-        {
-            await using var connection = await OpenAsync(token).ConfigureAwait(false);
-            await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(token).ConfigureAwait(false);
+        await using var connection = await OpenAsync(token).ConfigureAwait(false);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(token).ConfigureAwait(false);
 
+        await ExecuteNonQueryAsync(connection, transaction, """
+            CREATE TABLE IF NOT EXISTS SchemaVersion (Version INTEGER NOT NULL);
+            INSERT INTO SchemaVersion (Version)
+            SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM SchemaVersion);
+            """, token).ConfigureAwait(false);
+
+        var version = await ReadSchemaVersionAsync(connection, transaction, token).ConfigureAwait(false);
+        if (version > CurrentSchemaVersion)
+            throw new NotSupportedException("This database was written by a newer version of NovaClip.");
+
+        if (version < 1)
+        {
             await ExecuteNonQueryAsync(connection, transaction, """
-                CREATE TABLE IF NOT EXISTS SchemaVersion (Version INTEGER NOT NULL);
-                INSERT INTO SchemaVersion (Version)
-                SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM SchemaVersion);
+                CREATE TABLE IF NOT EXISTS DownloadTasks (
+                    Id TEXT PRIMARY KEY,
+                    PageUrl TEXT NOT NULL,
+                    Title TEXT NOT NULL,
+                    Status INTEGER NOT NULL,
+                    OperationState INTEGER NOT NULL DEFAULT 0,
+                    CreatedAt TEXT NOT NULL,
+                    UpdatedAt TEXT NOT NULL,
+                    OutputPath TEXT NOT NULL,
+                    SelectedQualityId INTEGER NULL,
+                    SelectedCodec TEXT NULL,
+                    ErrorCode TEXT NULL,
+                    ErrorMessage TEXT NULL,
+                    DownloadedBytes INTEGER NOT NULL DEFAULT 0,
+                    TotalBytes INTEGER NULL,
+                    RunId INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS DownloadHistory (
+                    Id TEXT PRIMARY KEY,
+                    PageUrl TEXT NOT NULL,
+                    Title TEXT NOT NULL,
+                    Status INTEGER NOT NULL,
+                    CreatedAt TEXT NOT NULL,
+                    UpdatedAt TEXT NOT NULL,
+                    OutputPath TEXT NOT NULL,
+                    SelectedQualityId INTEGER NULL,
+                    SelectedCodec TEXT NULL,
+                    ErrorCode TEXT NULL,
+                    ErrorMessage TEXT NULL,
+                    DownloadedBytes INTEGER NOT NULL DEFAULT 0,
+                    TotalBytes INTEGER NULL,
+                    RunId INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS DurableObligations (
+                    Id TEXT PRIMARY KEY,
+                    Kind INTEGER NOT NULL,
+                    Payload TEXT NOT NULL,
+                    CreatedAt TEXT NOT NULL,
+                    UpdatedAt TEXT NOT NULL,
+                    Attempts INTEGER NOT NULL DEFAULT 0,
+                    LastError TEXT NULL,
+                    CompletedAt TEXT NULL
+                );
                 """, token).ConfigureAwait(false);
+            await SetSchemaVersionAsync(connection, transaction, 1, token).ConfigureAwait(false);
+            version = 1;
+        }
 
-            var version = await ReadSchemaVersionAsync(connection, transaction, token).ConfigureAwait(false);
-            if (version < 1)
-            {
-                await ExecuteNonQueryAsync(connection, transaction, """
-                    CREATE TABLE IF NOT EXISTS DownloadTasks (
-                        Id TEXT PRIMARY KEY,
-                        PageUrl TEXT NOT NULL,
-                        Title TEXT NOT NULL,
-                        Status INTEGER NOT NULL,
-                        OperationState INTEGER NOT NULL DEFAULT 0,
-                        CreatedAt TEXT NOT NULL,
-                        UpdatedAt TEXT NOT NULL,
-                        OutputPath TEXT NOT NULL,
-                        SelectedQualityId INTEGER NULL,
-                        SelectedCodec TEXT NULL,
-                        ErrorCode TEXT NULL,
-                        ErrorMessage TEXT NULL,
-                        DownloadedBytes INTEGER NOT NULL DEFAULT 0,
-                        TotalBytes INTEGER NULL,
-                        RunId INTEGER NOT NULL DEFAULT 0
-                    );
-                    CREATE TABLE IF NOT EXISTS DownloadHistory (
-                        Id TEXT PRIMARY KEY,
-                        PageUrl TEXT NOT NULL,
-                        Title TEXT NOT NULL,
-                        Status INTEGER NOT NULL,
-                        CreatedAt TEXT NOT NULL,
-                        UpdatedAt TEXT NOT NULL,
-                        OutputPath TEXT NOT NULL,
-                        SelectedQualityId INTEGER NULL,
-                        SelectedCodec TEXT NULL,
-                        ErrorCode TEXT NULL,
-                        ErrorMessage TEXT NULL,
-                        DownloadedBytes INTEGER NOT NULL DEFAULT 0,
-                        TotalBytes INTEGER NULL,
-                        RunId INTEGER NOT NULL DEFAULT 0
-                    );
-                    CREATE TABLE IF NOT EXISTS DurableObligations (
-                        Id TEXT PRIMARY KEY,
-                        Kind INTEGER NOT NULL,
-                        Payload TEXT NOT NULL,
-                        CreatedAt TEXT NOT NULL,
-                        UpdatedAt TEXT NOT NULL,
-                        Attempts INTEGER NOT NULL DEFAULT 0,
-                        LastError TEXT NULL,
-                        CompletedAt TEXT NULL
-                    );
-                    """, token).ConfigureAwait(false);
-                await SetSchemaVersionAsync(connection, transaction, 1, token).ConfigureAwait(false);
-                version = 1;
-            }
+        if (version < 2)
+        {
+            await EnsureColumnAsync(connection, transaction, "DownloadTasks", "RunId", "INTEGER NOT NULL DEFAULT 0", token).ConfigureAwait(false);
+            await EnsureColumnAsync(connection, transaction, "DownloadHistory", "RunId", "INTEGER NOT NULL DEFAULT 0", token).ConfigureAwait(false);
+            await ExecuteNonQueryAsync(connection, transaction, """
+                CREATE INDEX IF NOT EXISTS IX_DownloadTasks_UpdatedAt_Id ON DownloadTasks (UpdatedAt DESC, Id DESC);
+                CREATE INDEX IF NOT EXISTS IX_DownloadHistory_UpdatedAt_Id ON DownloadHistory (UpdatedAt DESC, Id DESC);
+                CREATE INDEX IF NOT EXISTS IX_DurableObligations_Pending ON DurableObligations (CompletedAt, UpdatedAt);
+                """, token).ConfigureAwait(false);
+            await SetSchemaVersionAsync(connection, transaction, 2, token).ConfigureAwait(false);
+        }
 
-            if (version < 2)
-            {
-                await EnsureColumnAsync(connection, transaction, "DownloadTasks", "RunId", "INTEGER NOT NULL DEFAULT 0", token).ConfigureAwait(false);
-                await EnsureColumnAsync(connection, transaction, "DownloadHistory", "RunId", "INTEGER NOT NULL DEFAULT 0", token).ConfigureAwait(false);
-                await ExecuteNonQueryAsync(connection, transaction, """
-                    CREATE INDEX IF NOT EXISTS IX_DownloadTasks_UpdatedAt_Id ON DownloadTasks (UpdatedAt DESC, Id DESC);
-                    CREATE INDEX IF NOT EXISTS IX_DownloadHistory_UpdatedAt_Id ON DownloadHistory (UpdatedAt DESC, Id DESC);
-                    CREATE INDEX IF NOT EXISTS IX_DurableObligations_Pending ON DurableObligations (CompletedAt, UpdatedAt);
-                    """, token).ConfigureAwait(false);
-                await SetSchemaVersionAsync(connection, transaction, 2, token).ConfigureAwait(false);
-            }
+        if (version < 3)
+        {
+            await EnsureColumnAsync(connection, transaction, "DownloadTasks", "OperationState", "INTEGER NOT NULL DEFAULT 0", token).ConfigureAwait(false);
+            await EnsureColumnAsync(connection, transaction, "DownloadHistory", "OperationState", "INTEGER NOT NULL DEFAULT 0", token).ConfigureAwait(false);
+            await SetSchemaVersionAsync(connection, transaction, CurrentSchemaVersion, token).ConfigureAwait(false);
+        }
 
-            if (version < 3)
-            {
-                await EnsureColumnAsync(connection, transaction, "DownloadTasks", "OperationState", "INTEGER NOT NULL DEFAULT 0", token).ConfigureAwait(false);
-                await EnsureColumnAsync(connection, transaction, "DownloadHistory", "OperationState", "INTEGER NOT NULL DEFAULT 0", token).ConfigureAwait(false);
-                await SetSchemaVersionAsync(connection, transaction, CurrentSchemaVersion, token).ConfigureAwait(false);
-            }
-
-            await transaction.CommitAsync(token).ConfigureAwait(false);
-        }, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(token).ConfigureAwait(false);
     }
 
-    private bool TryCreateBackup()
+    private static void CopyDatabase(string sourcePath, string destinationPath, bool restoring)
     {
+        var temporary = destinationPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            if (!File.Exists(_databasePath)) return false;
-            var temporary = _backupPath + ".tmp";
-            File.Copy(_databasePath, temporary, overwrite: true);
-            File.Move(temporary, _backupPath, overwrite: true);
-            return true;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            System.Diagnostics.Debug.WriteLine($"NovaClip database backup could not be refreshed: {exception.Message}");
-            return false;
-        }
-    }
+            using (var source = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = sourcePath, Mode = SqliteOpenMode.ReadOnly, Pooling = false
+            }.ToString()))
+            using (var copy = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = temporary, Pooling = false
+            }.ToString()))
+            {
+                source.Open();
+                copy.Open();
+                source.BackupDatabase(copy);
+                using var check = copy.CreateCommand();
+                check.CommandText = "PRAGMA quick_check(1)";
+                if (!string.Equals(check.ExecuteScalar() as string, "ok", StringComparison.Ordinal))
+                    throw new InvalidDataException("The NovaClip database copy failed its integrity check.");
 
-    private bool TryRestoreBackup()
-    {
-        try
-        {
-            if (!File.Exists(_backupPath)) return false;
-            File.Copy(_backupPath, _databasePath, overwrite: true);
-            return true;
+                if (restoring)
+                {
+                    check.CommandText = "SELECT Version FROM SchemaVersion LIMIT 1";
+                    if (check.ExecuteScalar() is not long version || version < 0 || version > CurrentSchemaVersion)
+                        throw new InvalidDataException("The NovaClip database backup has an unsupported schema.");
+                }
+            }
+
+            if (restoring)
+            {
+                // A journal from the damaged database must never be replayed over the restored snapshot.
+                foreach (var suffix in new[] { "-journal", "-wal", "-shm" })
+                    File.Delete(destinationPath + suffix);
+            }
+            File.Move(temporary, destinationPath, overwrite: true);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        finally
         {
-            System.Diagnostics.Debug.WriteLine($"NovaClip database backup could not be restored: {exception.Message}");
-            return false;
+            File.Delete(temporary);
         }
     }
 
@@ -242,12 +256,10 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
             SELECT Id, Kind, Payload, CreatedAt, UpdatedAt, Attempts, LastError
             FROM DurableObligations
             WHERE CompletedAt IS NULL
-            ORDER BY UpdatedAt ASC, Id ASC
-            LIMIT $limit;
+            ORDER BY UpdatedAt ASC, Id ASC;
             """;
-        command.Parameters.AddWithValue("$limit", limit);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (result.Count < limit && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             if (!Guid.TryParse(reader.GetString(0), out var id) || !Enum.IsDefined(typeof(DurableObligationKind), reader.GetInt32(1))) continue;
             if (!DateTimeOffset.TryParse(reader.GetString(3), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var created) ||
@@ -303,7 +315,8 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
                     DownloadedBytes = excluded.DownloadedBytes,
                     TotalBytes = excluded.TotalBytes,
                     RunId = excluded.RunId
-                WHERE excluded.UpdatedAt >= {table}.UpdatedAt;
+                WHERE excluded.RunId > {table}.RunId
+                   OR (excluded.RunId = {table}.RunId AND excluded.UpdatedAt >= {table}.UpdatedAt);
                 """;
             AddParameters(command, snapshot);
             await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
@@ -348,18 +361,16 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
             SELECT Id, PageUrl, Title, Status, OperationState, CreatedAt, UpdatedAt, OutputPath, SelectedQualityId, SelectedCodec, ErrorCode, ErrorMessage, DownloadedBytes, TotalBytes, RunId
             FROM {table}
             {cursorClause}
-            ORDER BY UpdatedAt DESC, Id DESC
-            LIMIT $limit;
+            ORDER BY UpdatedAt DESC, Id DESC;
             """;
         if (beforeUpdatedAt is not null && beforeId is not null)
         {
             command.Parameters.AddWithValue("$beforeUpdatedAt", beforeUpdatedAt.Value.ToString("O"));
             command.Parameters.AddWithValue("$beforeId", beforeId.Value.ToString("D"));
         }
-        command.Parameters.AddWithValue("$limit", limit + 1);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        var result = new List<DownloadTaskSnapshot>(limit);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        var result = new List<DownloadTaskSnapshot>(limit + 1);
+        while (result.Count <= limit && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             var snapshot = ReadSnapshot(reader);
             if (snapshot is not null) result.Add(snapshot);
@@ -438,8 +449,16 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var connection = new SqliteConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        return connection;
+        try
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     private static async Task<int> ReadSchemaVersionAsync(SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)

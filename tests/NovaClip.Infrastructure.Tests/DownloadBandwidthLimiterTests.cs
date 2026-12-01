@@ -18,6 +18,20 @@ public sealed class DownloadBandwidthLimiterTests
         await Task.WhenAll(Enumerable.Range(0,4).Select(_=>limiter.ConsumeAsync(10_000,CancellationToken.None).AsTask()));
         Assert.True(timer.Elapsed >= TimeSpan.FromMilliseconds(230), $"Aggregate limit bypassed: {timer.Elapsed}");
     }
+    [Fact]
+    public async Task ReapplyingLimitDoesNotRefillConsumedBandwidth()
+    {
+        var limiter = new DownloadBandwidthLimiter();
+        limiter.SetLimit(1);
+        await limiter.ConsumeAsync(1, CancellationToken.None);
+        limiter.SetLimit(1);
+        using var stop = new CancellationTokenSource();
+        var pending = limiter.ConsumeAsync(1, stop.Token).AsTask();
+        Assert.False(pending.IsCompleted);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+    }
+
     [Fact] public async Task DisableWakesWaitingConsumers()
     {
         var limiter=new DownloadBandwidthLimiter();limiter.SetLimit(1);

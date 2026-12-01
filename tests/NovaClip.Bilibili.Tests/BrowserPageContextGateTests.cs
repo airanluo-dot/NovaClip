@@ -20,6 +20,8 @@ public sealed class BrowserPageContextGateTests
     [InlineData(VideoUrl + "?p=1", VideoUrl + "?p=1", VideoUrl + "?p=2", false)]
     [InlineData(VideoUrl + "?p=2", VideoUrl + "?p=2", VideoUrl + "?p=2", true)]
     [InlineData(VideoUrl + "?from=search", VideoUrl, VideoUrl + "?tracking=player", true)]
+    [InlineData("https://www.bilibili.com:8443/video/BV17x411w7KC/", VideoUrl, VideoUrl, false)]
+    [InlineData("https://www.bilibili.com:443/video/BV17x411w7KC/", VideoUrl, VideoUrl, true)]
     [InlineData("https://www.bilibili.com/video/BV17X411w7KC/", VideoUrl, VideoUrl, false)]
     public void ContextRequiresBothDomAndIntendedPage(string observed, string source, string intended, bool accepted)
     {

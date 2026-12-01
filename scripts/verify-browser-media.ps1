@@ -12,14 +12,17 @@ $root = Split-Path -Parent $exe
 $resultPath = Join-Path $root "media-acceptance\result.json"
 if (Get-Process NovaClip -ErrorAction SilentlyContinue) { throw "REAL_MEDIA_ACCEPTANCE_REQUIRES_APP_CLOSED" }
 if (Test-Path $resultPath) { Remove-Item $resultPath -Force }
-$env:NOVACLIP_MEDIA_ACCEPTANCE_URL = $VideoUrl
-$env:NOVACLIP_MEDIA_ACCEPTANCE_MULTIPART_URL = $MultipartVideoUrl
-$env:NOVACLIP_BUILD_COMMIT = $BuildCommit
-$env:NOVACLIP_ACCEPTANCE_BASELINE = if ($BaselineHarnessOverlay) { "1" } else { "0" }
-$env:NOVACLIP_MEDIA_ACCEPTANCE_FFMPEG = (Get-Command ffmpeg.exe -ErrorAction Stop).Source
+$startInfo = [Diagnostics.ProcessStartInfo]::new($exe)
+$startInfo.UseShellExecute = $false
+$startInfo.WorkingDirectory = $root
+$startInfo.EnvironmentVariables["NOVACLIP_MEDIA_ACCEPTANCE_URL"] = $VideoUrl
+$startInfo.EnvironmentVariables["NOVACLIP_MEDIA_ACCEPTANCE_MULTIPART_URL"] = $MultipartVideoUrl
+$startInfo.EnvironmentVariables["NOVACLIP_BUILD_COMMIT"] = $BuildCommit
+$startInfo.EnvironmentVariables["NOVACLIP_ACCEPTANCE_BASELINE"] = if ($BaselineHarnessOverlay) { "1" } else { "0" }
+$startInfo.EnvironmentVariables["NOVACLIP_MEDIA_ACCEPTANCE_FFMPEG"] = (Get-Command ffmpeg.exe -ErrorAction Stop).Source
 # The acceptance runner emits only bounded public identity/state evidence. It uses
 # real playback, WebView2 observations and the same UI enqueue command; no fixture.
-$process = Start-Process $exe -PassThru
+$process = [Diagnostics.Process]::Start($startInfo)
 try {
     $deadline = (Get-Date).AddMinutes(6)
     do {
@@ -61,10 +64,6 @@ try {
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
         }
     }
-    Remove-Item Env:NOVACLIP_MEDIA_ACCEPTANCE_URL -ErrorAction SilentlyContinue
-    Remove-Item Env:NOVACLIP_MEDIA_ACCEPTANCE_MULTIPART_URL -ErrorAction SilentlyContinue
-    Remove-Item Env:NOVACLIP_BUILD_COMMIT -ErrorAction SilentlyContinue
-    Remove-Item Env:NOVACLIP_ACCEPTANCE_BASELINE -ErrorAction SilentlyContinue
-    Remove-Item Env:NOVACLIP_MEDIA_ACCEPTANCE_FFMPEG -ErrorAction SilentlyContinue
+    $process.Dispose()
     if ($shutdownFailed) { throw "REAL_MEDIA_ACCEPTANCE_APP_SHUTDOWN_NOT_COMPLETED" }
 }

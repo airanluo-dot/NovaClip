@@ -66,10 +66,16 @@ public sealed partial class DownloadsPage : Page
                     error.Text = string.IsNullOrWhiteSpace(urlBox.Text) ? string.Empty : Text.GetString("DirectFile_Invalid");
                 }
             }
+            var suggestedName = string.Empty;
             urlBox.TextChanged += (_, _) =>
             {
-                if (string.IsNullOrWhiteSpace(nameBox.Text) && DirectFileRequestFactory.TryParseUrl(urlBox.Text, out var uri))
-                    nameBox.Text = DirectFileRequestFactory.SuggestFileName(uri!);
+                if (string.IsNullOrWhiteSpace(nameBox.Text) || nameBox.Text == suggestedName)
+                {
+                    suggestedName = DirectFileRequestFactory.TryParseUrl(urlBox.Text, out var uri)
+                        ? DirectFileRequestFactory.SuggestFileName(uri!)
+                        : string.Empty;
+                    nameBox.Text = suggestedName;
+                }
                 Validate();
             };
             nameBox.TextChanged += (_, _) => Validate();
@@ -156,18 +162,22 @@ public sealed partial class DownloadsPage : Page
 
     private void DownloadsPage_Loaded(object sender, RoutedEventArgs e)
     {
-        foreach (var task in AppServices.Downloads.GetTasks())
-        {
-            _pendingSnapshots[task.Id] = task;
-        }
-
         AppServices.Downloads.TaskChanged -= Downloads_TaskChanged;
         AppServices.Downloads.TaskChanged += Downloads_TaskChanged;
+        foreach (var task in AppServices.Downloads.GetTasks()) QueueSnapshot(task);
         _coalesceTimer.Start();
     }
 
     private void Downloads_TaskChanged(object? sender, DownloadTaskSnapshot snapshot) =>
-        _pendingSnapshots[snapshot.Id] = snapshot;
+        QueueSnapshot(snapshot);
+
+    private void QueueSnapshot(DownloadTaskSnapshot snapshot) =>
+        _pendingSnapshots.AddOrUpdate(snapshot.Id, snapshot, (_, previous) =>
+            IsOlder(snapshot, previous) ? previous : snapshot);
+
+    private static bool IsOlder(DownloadTaskSnapshot candidate, DownloadTaskSnapshot current) =>
+        candidate.RunId < current.RunId ||
+        (candidate.RunId == current.RunId && candidate.UpdatedAt < current.UpdatedAt);
 
     private void CoalesceTimer_Tick(DispatcherQueueTimer sender, object? args)
     {
@@ -256,13 +266,12 @@ public sealed partial class DownloadsPage : Page
         public string PauseResumeText => Text.GetString(State is DownloadTaskState.Paused or DownloadTaskState.Failed
             ? "Downloads_ResumeAction" : "Downloads_PauseAction");
         public string? ErrorMessage => Snapshot.ErrorMessage;
-        public double ProgressFraction => Snapshot.TotalBytes is > 0
-            ? Math.Clamp((double)Snapshot.DownloadedBytes / Snapshot.TotalBytes.Value, 0, 1)
-            : 0;
+        public double ProgressFraction => State == DownloadTaskState.Completed ? 1 :
+            Snapshot.TotalBytes is > 0 ? Math.Clamp((double)Snapshot.DownloadedBytes / Snapshot.TotalBytes.Value, 0, 1) : 0;
 
         public void Update(DownloadTaskSnapshot snapshot)
         {
-            if (Snapshot == snapshot) return;
+            if (Snapshot == snapshot || IsOlder(snapshot, Snapshot)) return;
             Snapshot = snapshot;
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty));
         }

@@ -14,7 +14,7 @@ public sealed class OutputReservationTests
         {
             var reservations = await Task.WhenAll(
                 Enumerable.Range(0, 100).Select(_ =>
-                    service.ReserveAsync(Guid.NewGuid(), root, "same-title.mp4")));
+                    Task.Run(() => service.ReserveAsync(Guid.NewGuid(), root, "same-title.mp4"))));
 
             Assert.Equal(100, reservations.Select(item => item.OutputPath).Distinct(StringComparer.OrdinalIgnoreCase).Count());
             Assert.All(reservations, item => Assert.True(File.Exists(item.MarkerPath)));
@@ -51,6 +51,24 @@ public sealed class OutputReservationTests
         {
             DeleteRoot(root);
         }
+    }
+
+    [Fact]
+    public async Task LeavesUnrelatedFilesWithReservationSuffixIntact()
+    {
+        var root = CreateRoot();
+        using var service = new OutputReservationService();
+        try
+        {
+            var output = Path.Combine(root, "movie.mp4");
+            var unrelated = output + ".novaclip-reservation";
+            await File.WriteAllTextAsync(unrelated, "user data");
+            var reservation = await service.ReserveAsync(Guid.NewGuid(), root, "movie.mp4");
+            Assert.NotEqual(output, reservation.OutputPath);
+            Assert.Equal("user data", await File.ReadAllTextAsync(unrelated));
+            await service.ReleaseAsync(reservation);
+        }
+        finally { DeleteRoot(root); }
     }
 
     [Fact]

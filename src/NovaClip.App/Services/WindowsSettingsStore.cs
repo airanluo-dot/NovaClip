@@ -32,10 +32,13 @@ public sealed class WindowsSettingsStore
     private const int MaxSettingsBytes = 1_000_000;
     private static readonly JsonSerializerOptions JsonOptions = CreateJsonOptions();
     private readonly object _saveGate = new();
-    private readonly string _settingsPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "NovaClip",
-        "settings.json");
+    private readonly string _settingsPath;
+    private bool _newerSchema;
+
+    public WindowsSettingsStore() : this(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NovaClip", "settings.json")) { }
+
+    internal WindowsSettingsStore(string settingsPath) => _settingsPath = settingsPath;
 
     public string DownloadDirectory { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
     public int MaxConcurrentTasks { get; set; } = 2;
@@ -52,7 +55,7 @@ public sealed class WindowsSettingsStore
     public bool MergeAfterDownload { get; set; } = true;
     public bool DeleteTemporaryFilesAfterMerge { get; set; } = true;
     public bool AutoCheckUpdates { get; set; } = true;
-    public UpdateChannel UpdateChannel { get; set; } = UpdateChannel.Preview;
+    public UpdateChannel UpdateChannel { get; set; } = UpdateChannel.Stable;
     public string UpdateFeedRepository { get; set; } = "airanluo-dot/NovaClip";
     public string Theme { get; set; } = "System";
     public string? LastBrowserUrl { get; set; }
@@ -60,6 +63,7 @@ public sealed class WindowsSettingsStore
 
     public async Task LoadAsync()
     {
+        _newerSchema = false;
         if (!File.Exists(_settingsPath)) return;
 
         var defaults = Capture();
@@ -67,10 +71,16 @@ public sealed class WindowsSettingsStore
         {
             if (new FileInfo(_settingsPath).Length > MaxSettingsBytes) throw new InvalidDataException("The settings file is too large.");
             var json = await File.ReadAllTextAsync(_settingsPath).ConfigureAwait(true);
-            var document = JsonSerializer.Deserialize<SettingsDocument>(json, JsonOptions);
-            if (document is null || document.SchemaVersion > CurrentSchemaVersion) throw new InvalidDataException("The settings schema is newer than this application.");
+            using var parsed = JsonDocument.Parse(json);
+            if (parsed.RootElement.TryGetProperty("SchemaVersion", out var schema) && schema.TryGetInt32(out var version) && version > CurrentSchemaVersion)
+            {
+                _newerSchema = true;
+                throw new InvalidDataException("The settings schema is newer than this application.");
+            }
+            var document = parsed.Deserialize<SettingsDocument>(JsonOptions)
+                ?? throw new InvalidDataException("The settings document is empty.");
 
-            if (!string.IsNullOrWhiteSpace(document.DownloadDirectory) && Path.IsPathRooted(document.DownloadDirectory)) DownloadDirectory = document.DownloadDirectory;
+            if (!string.IsNullOrWhiteSpace(document.DownloadDirectory) && Path.IsPathFullyQualified(document.DownloadDirectory)) DownloadDirectory = document.DownloadDirectory;
             MaxConcurrentTasks = Math.Clamp(document.MaxConcurrentTasks, 1, 3);
             MaxDownloadConnections = Math.Clamp(document.MaxDownloadConnections, 1, 256);
             DownloadSpeedLimitKiB = Math.Clamp(document.DownloadSpeedLimitKiB, 0, 1_048_576);
@@ -81,7 +91,7 @@ public sealed class WindowsSettingsStore
             BrowserStartup = document.BrowserStartup ?? BrowserStartup;
             ExternalLinkBehavior = document.ExternalLinkBehavior ?? ExternalLinkBehavior;
             DebugLogging = document.DebugLogging;
-            FfmpegPath = IsUsableFfmpegPath(document.FfmpegPath) ? document.FfmpegPath : null;
+            FfmpegPath = IsValidFfmpegPath(document.FfmpegPath) ? document.FfmpegPath : null;
             MergeAfterDownload = document.MergeAfterDownload;
             DeleteTemporaryFilesAfterMerge = document.DeleteTemporaryFilesAfterMerge;
             AutoCheckUpdates = document.AutoCheckUpdates;
@@ -147,7 +157,7 @@ public sealed class WindowsSettingsStore
 
     public void Validate()
     {
-        if (string.IsNullOrWhiteSpace(DownloadDirectory) || !Path.IsPathRooted(DownloadDirectory)) throw new InvalidDataException("The download directory must be absolute.");
+        if (string.IsNullOrWhiteSpace(DownloadDirectory) || !Path.IsPathFullyQualified(DownloadDirectory)) throw new InvalidDataException("The download directory must be absolute.");
         if (MaxConcurrentTasks is < 1 or > 3 || MaxDownloadConnections is < 1 or > 256 || MaxRetryAttempts is < 1 or > 8 || DownloadSpeedLimitKiB is < 0 or > 1_048_576) throw new InvalidDataException("The download limits are outside the supported range.");
         if (DefaultQuality is not ("Highest" or "Player" or "1080P" or "720P")) throw new InvalidDataException("The default quality is invalid.");
         if (DefaultCodec is not ("Auto" or "AVC" or "HEVC" or "AV1")) throw new InvalidDataException("The default codec is invalid.");
@@ -157,7 +167,7 @@ public sealed class WindowsSettingsStore
         if (!Enum.IsDefined(UpdateChannel)) throw new InvalidDataException("The update channel is invalid.");
         if (string.IsNullOrWhiteSpace(UpdateFeedRepository) || UpdateFeedRepository.Length > 200 || UpdateFeedRepository.Count(character => character == '/') != 1) throw new InvalidDataException("The update repository is invalid.");
         if (Theme is not ("System" or "Light" or "Dark")) throw new InvalidDataException("The theme is invalid.");
-        if (FfmpegPath is not null && !IsUsableFfmpegPath(FfmpegPath)) throw new InvalidDataException("The FFmpeg path is invalid.");
+        if (FfmpegPath is not null && !IsValidFfmpegPath(FfmpegPath)) throw new InvalidDataException("The FFmpeg path is invalid.");
         if (LastBrowserUrl is not null && !IsUsableBrowserUrl(LastBrowserUrl)) throw new InvalidDataException("The last browser URL is invalid.");
     }
 
@@ -167,6 +177,7 @@ public sealed class WindowsSettingsStore
         {
             try
             {
+                if (_newerSchema) throw new InvalidDataException("Cannot overwrite settings from a newer application.");
                 Validate();
                 var directory = Path.GetDirectoryName(_settingsPath)!;
                 Directory.CreateDirectory(directory);
@@ -189,8 +200,8 @@ public sealed class WindowsSettingsStore
                     DebugLogging,
                     Theme,
                     LastBrowserUrl,
-            MaxDownloadConnections,
-            DownloadSpeedLimitKiB);
+                    MaxDownloadConnections,
+                    DownloadSpeedLimitKiB);
                 var json = JsonSerializer.Serialize(document, JsonOptions);
                 var tempPath = _settingsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
@@ -225,11 +236,10 @@ public sealed class WindowsSettingsStore
         return options;
     }
 
-    private static bool IsUsableFfmpegPath(string? path) =>
+    private static bool IsValidFfmpegPath(string? path) =>
         !string.IsNullOrWhiteSpace(path) &&
-        Path.IsPathRooted(path) &&
-        string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) &&
-        File.Exists(path);
+        Path.IsPathFullyQualified(path) &&
+        string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsUsableBrowserUrl(string? value) =>
         Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
@@ -265,5 +275,5 @@ public sealed class WindowsSettingsStore
         string? Theme = null,
         string? LastBrowserUrl = null,
         int MaxDownloadConnections = 64,
-    int DownloadSpeedLimitKiB = 0);
+        int DownloadSpeedLimitKiB = 0);
 }

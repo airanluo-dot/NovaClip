@@ -27,6 +27,22 @@ public sealed class SequentialTransferDeadlineTests
     }
 
     [Fact]
+    public async Task ShorterHttpClientTimeoutIsReportedAsATransferTimeout()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "NovaClip-timeout", Guid.NewGuid().ToString("N"));
+        using var client = new HttpClient(new BlockingHandler(true)) { Timeout = TimeSpan.FromMilliseconds(80) };
+        var downloader = new HttpRangeDownloader(client, idleTimeout: TimeSpan.FromSeconds(2));
+        var track = new MediaTrack { Type = TrackType.Video, TrackId = "test", Urls = [new MediaUrlCandidate("https://example.test/file")] };
+        try
+        {
+            await Assert.ThrowsAsync<TimeoutException>(() => downloader.DownloadTrackAsync(track,
+                Path.Combine(root, "video.part"), new RetryPolicy(1), null, null, CancellationToken.None));
+            Assert.Equal(0, downloader.Connections.Active);
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task UserCancellationRemainsCancellation()
     {
         var root = Path.Combine(Path.GetTempPath(), "NovaClip-timeout", Guid.NewGuid().ToString("N"));

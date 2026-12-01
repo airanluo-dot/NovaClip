@@ -16,7 +16,7 @@ public sealed class OutputReservationService : IOutputReservationService
         if (taskId == Guid.Empty) throw new ArgumentException("The task ID cannot be empty.", nameof(taskId));
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
-        if (!Path.IsPathRooted(directory)) throw new ArgumentException("The output directory must be absolute.", nameof(directory));
+        if (!Path.IsPathFullyQualified(directory)) throw new ArgumentException("The output directory must be absolute.", nameof(directory));
         if (Path.GetFileName(fileName) != fileName || fileName is "." or ".." || fileName.IndexOfAny(['/', '\\', '\0']) >= 0)
         {
             throw new ArgumentException("The output file name must be a single file name.", nameof(fileName));
@@ -39,28 +39,27 @@ public sealed class OutputReservationService : IOutputReservationService
             if (PathExists(outputPath)) continue;
 
             var markerPath = outputPath + MarkerSuffix;
+            FileStream? marker;
             try
             {
-                using var marker = new FileStream(markerPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 256, FileOptions.WriteThrough);
+                marker = new FileStream(markerPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            }
+            catch (Exception exception) when (IsCollision(exception, markerPath, outputPath))
+            {
+                marker = TryOpenStaleMarker(markerPath);
+                if (marker is null) continue;
+            }
+
+            using (marker)
+            {
                 var content = $"{taskId:D}|{Environment.ProcessId.ToString(CultureInfo.InvariantCulture)}|{DateTimeOffset.UtcNow:O}";
                 var bytes = Encoding.UTF8.GetBytes(content);
+                marker.Position = 0;
                 marker.Write(bytes);
+                marker.SetLength(bytes.Length);
                 marker.Flush(true);
-                return Task.FromResult(new OutputReservation(taskId, outputPath, markerPath));
             }
-            catch (IOException)
-            {
-                // Another task may own the marker. Reclaim only markers whose owner process is gone.
-                // Retry the same candidate after a stale marker is removed.
-                if (TryReclaimStaleMarker(markerPath)) index--;
-            }
-            catch (UnauthorizedAccessException) when (IsMarkerCollision(markerPath) || PathExists(outputPath))
-            {
-                // A concurrent commit may remove its marker between CreateNew failing and
-                // this filter running. Its committed output is also collision evidence.
-                // Real directory permission failures still propagate when neither exists.
-                if (TryReclaimStaleMarker(markerPath)) index--;
-            }
+            return Task.FromResult(new OutputReservation(taskId, outputPath, markerPath));
         }
 
         throw new IOException("Unable to reserve a unique output path.");
@@ -74,31 +73,39 @@ public sealed class OutputReservationService : IOutputReservationService
         cancellationToken.ThrowIfCancellationRequested();
 
         var current = reservation;
-        for (var attempt = 0; attempt < 100_000; attempt++)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            EnsureOwnership(current);
-            if (PathExists(current.OutputPath))
+            for (var attempt = 0; attempt < 100_000; attempt++)
             {
-                await ReleaseAsync(current, cancellationToken).ConfigureAwait(false);
-                current = await ReserveAsync(current.TaskId, Path.GetDirectoryName(current.OutputPath)!, Path.GetFileName(current.OutputPath), cancellationToken).ConfigureAwait(false);
-                continue;
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                EnsureOwnership(current);
+                if (!PathExists(current.OutputPath))
+                {
+                    try
+                    {
+                        File.Move(stagingPath, current.OutputPath, overwrite: false);
+                        TryDeleteMarker(current.MarkerPath);
+                        if (current != reservation) TryDeleteMarker(reservation.MarkerPath);
+                        return current;
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException && PathExists(current.OutputPath))
+                    {
+                        // Another writer committed between the existence check and move.
+                    }
+                }
 
-            try
-            {
-                File.Move(stagingPath, current.OutputPath, overwrite: false);
-                TryDeleteMarker(current.MarkerPath);
-                return current;
+                if (current != reservation) await ReleaseAsync(current, CancellationToken.None).ConfigureAwait(false);
+                current = await ReserveAsync(reservation.TaskId, Path.GetDirectoryName(reservation.OutputPath)!,
+                    Path.GetFileName(reservation.OutputPath), cancellationToken).ConfigureAwait(false);
             }
-            catch (IOException) when (PathExists(current.OutputPath))
-            {
-                await ReleaseAsync(current, cancellationToken).ConfigureAwait(false);
-                current = await ReserveAsync(current.TaskId, Path.GetDirectoryName(current.OutputPath)!, Path.GetFileName(current.OutputPath), cancellationToken).ConfigureAwait(false);
-            }
+            throw new IOException("Unable to commit the output without replacing an existing file.");
         }
-
-        throw new IOException("Unable to commit the output without replacing an existing file.");
+        catch
+        {
+            // Keep the caller's reservation valid so the same task can retry.
+            if (current != reservation) await ReleaseAsync(current, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
     }
 
     public Task ReleaseAsync(OutputReservation reservation, CancellationToken cancellationToken = default)
@@ -108,10 +115,10 @@ public sealed class OutputReservationService : IOutputReservationService
         if (reservation.TaskId == Guid.Empty) return Task.CompletedTask;
         try
         {
-            if (File.Exists(reservation.MarkerPath)) EnsureOwnership(reservation);
+            EnsureOwnership(reservation);
             TryDeleteMarker(reservation.MarkerPath);
         }
-        catch (FileNotFoundException)
+        catch (IOException exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             // A committed reservation has no marker.
         }
@@ -120,7 +127,6 @@ public sealed class OutputReservationService : IOutputReservationService
 
     private static void EnsureOwnership(OutputReservation reservation)
     {
-        if (!File.Exists(reservation.MarkerPath)) throw new InvalidOperationException("The output reservation is no longer owned by this task.");
         var content = File.ReadAllText(reservation.MarkerPath, Encoding.UTF8);
         if (!content.StartsWith(reservation.TaskId.ToString("D", CultureInfo.InvariantCulture) + "|", StringComparison.OrdinalIgnoreCase))
         {
@@ -128,34 +134,42 @@ public sealed class OutputReservationService : IOutputReservationService
         }
     }
 
-    private static bool TryReclaimStaleMarker(string path)
+    private static FileStream? TryOpenStaleMarker(string path)
     {
+        FileStream? stream = null;
         try
         {
-            if (!File.Exists(path)) return false;
-            var parts = File.ReadAllText(path, Encoding.UTF8).Split('|');
-            var validTimestamp = parts.Length == 3 && DateTimeOffset.TryParse(
-                parts[2],
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.RoundtripKind,
-                out _);
-            var ownerAlive = parts.Length == 3 &&
-                int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var processId) &&
-                IsProcessAlive(processId);
-            if (validTimestamp && ownerAlive) return false;
-            File.Delete(path);
-            return true;
-        }
-        catch (IOException)
-        {
-            // The owner may be completing a commit or another process may be reclaiming it.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Keep the marker when its ownership cannot be established.
-        }
+            using (var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                if (!BelongsToExitedProcess(probe)) return null;
+            }
 
-        return false;
+            stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            if (!BelongsToExitedProcess(stream)) return null;
+            var stale = stream;
+            stream = null;
+            return stale;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+        finally
+        {
+            stream?.Dispose();
+        }
+    }
+
+    private static bool BelongsToExitedProcess(FileStream stream)
+    {
+        // Unrelated files with this suffix are occupied paths, including malformed or empty markers.
+        if (stream.Length > 256) return false;
+        using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+        var parts = reader.ReadToEnd().Split('|');
+        return parts.Length == 3 && Guid.TryParse(parts[0], out _) &&
+            int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var processId) &&
+            DateTimeOffset.TryParse(parts[2], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _) &&
+            !IsProcessAlive(processId);
     }
 
     private static bool IsProcessAlive(int processId)
@@ -177,13 +191,15 @@ public sealed class OutputReservationService : IOutputReservationService
         }
     }
 
-    private static bool IsMarkerCollision(string path) => File.Exists(path) || Directory.Exists(path);
+    private static bool IsCollision(Exception error, string markerPath, string outputPath) =>
+        error is IOException or UnauthorizedAccessException &&
+        (PathExists(markerPath) || PathExists(outputPath) || (error.HResult & 0xffff) is 17 or 80 or 183);
 
     private static bool PathExists(string path) => File.Exists(path) || Directory.Exists(path);
 
     private static void TryDeleteMarker(string path)
     {
-        try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { }
+        try { if (File.Exists(path)) File.Delete(path); } catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
     }
 
     public void Dispose()

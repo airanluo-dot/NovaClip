@@ -13,6 +13,7 @@ public sealed class DownloadPersistenceWorker : IAsyncDisposable
     private readonly ConcurrentDictionary<Guid, DownloadTaskSnapshot> _progress = new();
     private readonly Dictionary<Guid, ProgressCheckpoint> _checkpoints = [];
     private readonly Dictionary<Guid, DateTimeOffset> _retryNotBefore = [];
+    private readonly object _admissionGate = new();
     private readonly SemaphoreSlim _signal = new(0);
     private readonly CancellationTokenSource _stopSource = new();
     private readonly Task _worker;
@@ -28,31 +29,54 @@ public sealed class DownloadPersistenceWorker : IAsyncDisposable
 
     public void EnqueueProgress(DownloadTaskSnapshot snapshot)
     {
-        if (!IsAccepting) return;
-        var wasEmpty = _progress.IsEmpty;
-        _progress.AddOrUpdate(
-            snapshot.Id,
-            snapshot,
-            (_, existing) => snapshot.UpdatedAt >= existing.UpdatedAt ? snapshot : existing);
-        if (wasEmpty) ReleaseSignal();
+        lock (_admissionGate)
+        {
+            if (!IsAccepting) return;
+            _progress.AddOrUpdate(snapshot.Id, snapshot, (_, existing) => Latest(snapshot, existing));
+            SignalWorker();
+        }
     }
 
     public Task EnqueueCriticalAsync(DownloadTaskSnapshot snapshot, CancellationToken cancellationToken = default)
     {
-        if (!IsAccepting) return Task.FromException(new ObjectDisposedException(nameof(DownloadPersistenceWorker)));
-        cancellationToken.ThrowIfCancellationRequested();
-        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _critical.Enqueue(new CriticalWrite(snapshot, completion));
-        ReleaseSignal();
-        return completion.Task;
+        lock (_admissionGate)
+        {
+            if (!IsAccepting) return Task.FromException(new ObjectDisposedException(nameof(DownloadPersistenceWorker)));
+            cancellationToken.ThrowIfCancellationRequested();
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _critical.Enqueue(new CriticalWrite(snapshot, completion));
+            SignalWorker();
+            return completion.Task;
+        }
     }
 
     public async Task DrainAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
-        Interlocked.Exchange(ref _accepting, 0);
-        ReleaseSignal();
+        CloseAdmission();
         await _worker.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
     }
+
+    private void CloseAdmission()
+    {
+        lock (_admissionGate)
+        {
+            if (!IsAccepting) return;
+            Volatile.Write(ref _accepting, 0);
+            SignalWorker();
+        }
+    }
+
+    private void SignalWorker()
+    {
+        if (_signal.CurrentCount == 0) _signal.Release();
+    }
+
+    private static DownloadTaskSnapshot Latest(DownloadTaskSnapshot left, DownloadTaskSnapshot right) =>
+        left.RunId > right.RunId || (left.RunId == right.RunId && left.UpdatedAt >= right.UpdatedAt) ? left : right;
+
+    private bool HasNewerCheckpoint(DownloadTaskSnapshot snapshot) =>
+        _checkpoints.TryGetValue(snapshot.Id, out var latest) &&
+        (snapshot.RunId < latest.RunId || (snapshot.RunId == latest.RunId && snapshot.UpdatedAt < latest.UpdatedAt));
 
     private async Task WorkerAsync()
     {
@@ -74,8 +98,11 @@ public sealed class DownloadPersistenceWorker : IAsyncDisposable
                 {
                     try
                     {
-                        await _repository.UpsertAsync(critical.Snapshot, CancellationToken.None).ConfigureAwait(false);
-                        RecordCheckpoint(critical.Snapshot);
+                        if (!HasNewerCheckpoint(critical.Snapshot))
+                        {
+                            await _repository.UpsertAsync(critical.Snapshot, CancellationToken.None).ConfigureAwait(false);
+                            RecordCheckpoint(critical.Snapshot);
+                        }
                         critical.Completion.TrySetResult();
                     }
                     catch (Exception exception)
@@ -119,7 +146,7 @@ public sealed class DownloadPersistenceWorker : IAsyncDisposable
                 _progress.AddOrUpdate(
                     snapshot.Id,
                     snapshot,
-                    (_, existing) => existing.UpdatedAt >= snapshot.UpdatedAt ? existing : snapshot);
+                    (_, existing) => Latest(snapshot, existing));
             }
         }
     }
@@ -175,14 +202,9 @@ public sealed class DownloadPersistenceWorker : IAsyncDisposable
 
     private bool HasPending() => !_critical.IsEmpty || !_progress.IsEmpty;
 
-    private void ReleaseSignal()
-    {
-        try { _signal.Release(); } catch (ObjectDisposedException) { }
-    }
-
     public async ValueTask DisposeAsync()
     {
-        Interlocked.Exchange(ref _accepting, 0);
+        CloseAdmission();
         _stopSource.Cancel();
         try { await _worker.ConfigureAwait(false); } catch (OperationCanceledException) { }
         _stopSource.Dispose();

@@ -20,6 +20,12 @@ public sealed partial class SettingsPage : Page
 
     private void SettingsPage_Loaded(object sender, RoutedEventArgs e)
     {
+        LoadSettings();
+    }
+
+    private void LoadSettings()
+    {
+        _loading = true;
         var settings = AppServices.Settings;
         DownloadDirectoryText.Text = settings.DownloadDirectory;
         DownloadConnectionsBox.Value = settings.MaxDownloadConnections;
@@ -42,8 +48,10 @@ public sealed partial class SettingsPage : Page
 
     private void DownloadConnections_Changed(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
-        if (_loading || !double.IsFinite(sender.Value)) return;
-        var value = (int)Math.Clamp(Math.Round(sender.Value), 1, 256);
+        if (_loading) return;
+        var value = double.IsFinite(sender.Value)
+            ? (int)Math.Clamp(Math.Round(sender.Value), 1, 256)
+            : AppServices.Settings.MaxDownloadConnections;
         try { AppServices.SettingsCoordinator.Apply(settings => settings.MaxDownloadConnections = value); }
         catch (Exception exception) { ShowSettingsError("SETTINGS_SAVE_FAILED", exception); }
         _loading = true;
@@ -53,8 +61,10 @@ public sealed partial class SettingsPage : Page
 
     private void DownloadSpeed_Changed(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
-        if (_loading || !double.IsFinite(sender.Value)) return;
-        var value = (int)Math.Clamp(Math.Round(sender.Value), 0, 1_048_576);
+        if (_loading) return;
+        var value = double.IsFinite(sender.Value)
+            ? (int)Math.Clamp(Math.Round(sender.Value), 0, 1_048_576)
+            : AppServices.Settings.DownloadSpeedLimitKiB;
         try { AppServices.SettingsCoordinator.Apply(settings => settings.DownloadSpeedLimitKiB = value); }
         catch (Exception exception) { ShowSettingsError("SETTINGS_SAVE_FAILED", exception); }
         _loading = true;
@@ -67,6 +77,7 @@ public sealed partial class SettingsPage : Page
         if (_loading) return;
         try
         {
+            var previousChannel = AppServices.Settings.UpdateChannel;
             AppServices.SettingsCoordinator.Apply(settings =>
             {
                 if (ConcurrencyButtons.SelectedItem is RadioButton concurrency && int.TryParse(concurrency.Tag?.ToString(), out var count)) settings.MaxConcurrentTasks = count;
@@ -84,12 +95,14 @@ public sealed partial class SettingsPage : Page
                 if (ChannelButtons.SelectedItem is RadioButton channel && Enum.TryParse<UpdateChannel>(channel.Tag?.ToString(), out var parsed)) settings.UpdateChannel = parsed;
             });
             App.MainWindow?.ApplyTheme(AppServices.Settings.Theme);
+            if (previousChannel != AppServices.Settings.UpdateChannel) App.MainWindow?.RefreshUpdateNotice();
             SettingsInfoBar.Severity = InfoBarSeverity.Success;
             SettingsInfoBar.Message = _text.GetString("Settings_Saved");
             SettingsInfoBar.IsOpen = true;
         }
         catch (Exception exception)
         {
+            LoadSettings();
             ShowSettingsError("SETTINGS_SAVE_FAILED", exception);
         }
     }
@@ -117,7 +130,9 @@ public sealed partial class SettingsPage : Page
     {
         try
         {
-            if (Directory.Exists(AppServices.Settings.DownloadDirectory) && !await global::Windows.System.Launcher.LaunchFolderPathAsync(AppServices.Settings.DownloadDirectory)) ShowSettingsError("SETTINGS_OPEN_FOLDER_FAILED", null);
+            Directory.CreateDirectory(AppServices.Settings.DownloadDirectory);
+            if (!await global::Windows.System.Launcher.LaunchFolderPathAsync(AppServices.Settings.DownloadDirectory))
+                ShowSettingsError("SETTINGS_OPEN_FOLDER_FAILED", null);
         }
         catch (Exception exception)
         {
@@ -193,24 +208,38 @@ public sealed partial class SettingsPage : Page
     }
     private async void OpenLogs_Click(object sender, RoutedEventArgs e)
     {
-        try { await global::Windows.System.Launcher.LaunchFolderPathAsync(Path.GetDirectoryName(StartupDiagnostics.LogPath)!); }
+        try
+        {
+            if (!await global::Windows.System.Launcher.LaunchFolderPathAsync(Path.GetDirectoryName(StartupDiagnostics.LogPath)!))
+                ShowSettingsError("SETTINGS_OPEN_LOGS_FAILED", null);
+        }
         catch (Exception exception) { ShowSettingsError("SETTINGS_OPEN_LOGS_FAILED", exception); }
     }
     private void ResetDetector_Click(object sender, RoutedEventArgs e) => BrowserPage.Instance?.ResetDetector();
     private async void CheckUpdate_Click(object sender, RoutedEventArgs e)
     {
-        SettingsInfoBar.Message = _text.GetString("Update_Checking"); SettingsInfoBar.IsOpen = true;
+        CheckUpdateButton.IsEnabled = false;
+        ChannelButtons.IsEnabled = false;
+        SettingsInfoBar.Severity = InfoBarSeverity.Informational;
+        SettingsInfoBar.Message = _text.GetString("Update_Checking");
+        SettingsInfoBar.IsOpen = true;
         try
         {
             var update = await AppServices.UpdateCoordinator.CheckAsync();
+            App.MainWindow?.RefreshUpdateNotice();
             SettingsInfoBar.Message = update is null ? _text.GetString("Update_None") : _text.Format("Update_Found", update.Version);
         }
         catch (Exception exception)
         {
             ShowSettingsError("UPDATE_CHECK_FAILED", exception);
         }
+        finally
+        {
+            CheckUpdateButton.IsEnabled = true;
+            ChannelButtons.IsEnabled = true;
+        }
     }
-    private void RefreshFfmpegStatus() { FfmpegPathText.Text = AppServices.Settings.FfmpegPath ?? _text.GetString("Settings_FfmpegMissing"); }
+    private void RefreshFfmpegStatus() { FfmpegPathText.Text = AppServices.Ffmpeg.Locate() ?? _text.GetString("Settings_FfmpegMissing"); }
     private static string? SelectedTag(ComboBox box) => (box.SelectedItem as ComboBoxItem)?.Tag?.ToString();
     private static object? FindByTag(IEnumerable<object> items, string tag) => items.FirstOrDefault(item => item is FrameworkElement element && string.Equals(element.Tag?.ToString(), tag, StringComparison.OrdinalIgnoreCase));
     private void ShowSettingsInfo(string key)

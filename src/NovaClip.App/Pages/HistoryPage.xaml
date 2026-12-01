@@ -18,6 +18,10 @@
                 </DataTemplate></ListView.ItemTemplate>
             </ListView>
         </Grid>
-        <InfoBar x:Name="HistoryInfoBar" Grid.Row="2" IsOpen="False" IsClosable="True"/>
+        <InfoBar x:Name="HistoryInfoBar" Grid.Row="2" IsOpen="False" IsClosable="True">
+            <InfoBar.ActionButton>
+                <Button x:Name="RetryHistoryButton" x:Uid="History_Retry" Visibility="Collapsed" Click="RetryHistory_Click" />
+            </InfoBar.ActionButton>
+        </InfoBar>
     </Grid>
 </Page>

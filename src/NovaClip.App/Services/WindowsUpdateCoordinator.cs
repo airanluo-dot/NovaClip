@@ -11,20 +11,20 @@ public sealed class WindowsUpdateCoordinator : IDisposable
     private readonly WindowsSettingsStore _settings;
     private readonly string _currentVersion;
     private readonly bool _isPortableInstall;
-    private readonly Func<CancellationToken, Task> _prepareForUpdate;
     private readonly Action _requestClose;
     private readonly SemaphoreSlim _applyGate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
     private int _disposed;
     private readonly object _lifecycleLock = new();
     private int _activeOperations;
+    private bool _handedOff;
+    private long _checkSequence;
 
     public WindowsUpdateCoordinator(
         IUpdateService updateService,
         WindowsSettingsStore settings,
         string currentVersion,
         bool isPortableInstall,
-        Func<CancellationToken, Task> prepareForUpdate,
         Action requestClose)
     {
         _updateService = updateService ?? throw new ArgumentNullException(nameof(updateService));
@@ -32,7 +32,6 @@ public sealed class WindowsUpdateCoordinator : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(currentVersion);
         _currentVersion = currentVersion;
         _isPortableInstall = isPortableInstall;
-        _prepareForUpdate = prepareForUpdate ?? throw new ArgumentNullException(nameof(prepareForUpdate));
         _requestClose = requestClose ?? throw new ArgumentNullException(nameof(requestClose));
     }
 
@@ -51,14 +50,21 @@ public sealed class WindowsUpdateCoordinator : IDisposable
     {
         using var operation = EnterOperation();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
-        LatestUpdate = await _updateService.CheckForUpdateAsync(_currentVersion, _settings.UpdateChannel, linked.Token).ConfigureAwait(false);
-        if (Volatile.Read(ref _disposed) == 0 && LatestUpdate is not null)
+        long sequence;
+        lock (_lifecycleLock) sequence = ++_checkSequence;
+        var update = await _updateService.CheckForUpdateAsync(_currentVersion, _settings.UpdateChannel, linked.Token).ConfigureAwait(false);
+        lock (_lifecycleLock)
         {
-            try { UpdateAvailable?.Invoke(this, LatestUpdate); }
+            if (sequence != _checkSequence || _disposed != 0 || linked.IsCancellationRequested) return update;
+            LatestUpdate = update;
+        }
+        if (update is not null)
+        {
+            try { UpdateAvailable?.Invoke(this, update); }
             catch (Exception exception) { StartupDiagnostics.Warning("Update notification failed.", exception); }
         }
 
-        return LatestUpdate;
+        return update;
     }
 
     public async Task CheckSilentlyAsync(CancellationToken cancellationToken = default)
@@ -78,10 +84,12 @@ public sealed class WindowsUpdateCoordinator : IDisposable
         using var operation = EnterOperation();
         if (!await _applyGate.WaitAsync(0, cancellationToken).ConfigureAwait(false)) return false;
 
-        var tempRoot = Path.Combine(Path.GetTempPath(), "NovaClip", "updates", Guid.NewGuid().ToString("N"));
+        var stagingRoot = Path.Combine(Path.GetTempPath(), "NovaClip", "updates");
+        var tempRoot = Path.Combine(stagingRoot, Guid.NewGuid().ToString("N"));
         var handedOff = false;
         try
         {
+            if (_handedOff) return false;
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
             var usePortable = _isPortableInstall;
             var packageType = usePortable ? "portable" : "setup";
@@ -91,16 +99,20 @@ public sealed class WindowsUpdateCoordinator : IDisposable
             var updater = Path.Combine(AppContext.BaseDirectory, "NovaClip.Updater.exe");
             if (!File.Exists(updater)) return false;
 
+            CleanFinishedBootstraps(stagingRoot);
             Directory.CreateDirectory(tempRoot);
             var downloadedPath = Path.Combine(tempRoot, asset.Name);
             await _updateService.DownloadAssetAsync(asset, downloadedPath, progress, linked.Token).ConfigureAwait(false);
 
-            var info = new ProcessStartInfo(updater)
+            var bootstrap = Path.Combine(tempRoot, "NovaClip.Updater.bootstrap.exe");
+            File.Copy(updater, bootstrap);
+            var info = new ProcessStartInfo(bootstrap)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 WorkingDirectory = AppContext.BaseDirectory
             };
+            info.ArgumentList.Add("--bootstrap");
             info.ArgumentList.Add("--pid");
             info.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
 
@@ -110,6 +122,7 @@ public sealed class WindowsUpdateCoordinator : IDisposable
                 Directory.CreateDirectory(extracted);
                 await PortablePackageExtractor.ExtractAsync(downloadedPath, extracted, linked.Token).ConfigureAwait(false);
                 PortablePackageExtractor.ValidateApplicationFiles(extracted);
+                File.Delete(downloadedPath);
                 info.ArgumentList.Add("--source");
                 info.ArgumentList.Add(extracted);
                 info.ArgumentList.Add("--target");
@@ -126,15 +139,16 @@ public sealed class WindowsUpdateCoordinator : IDisposable
             info.ArgumentList.Add("--restart");
             info.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "NovaClip.exe"));
 
-            // Verify the updater can start before shutting down the download queue.
             // It waits for this process to exit before touching application files.
+            linked.Token.ThrowIfCancellationRequested();
             using var updaterProcess = Process.Start(info);
             if (updaterProcess is null) return false;
             try
             {
-                await _prepareForUpdate(linked.Token).ConfigureAwait(false);
+                linked.Token.ThrowIfCancellationRequested();
                 _requestClose();
                 handedOff = true;
+                _handedOff = true;
             }
             catch
             {
@@ -159,6 +173,22 @@ public sealed class WindowsUpdateCoordinator : IDisposable
             if (!handedOff) TryDeleteDirectory(tempRoot);
             _applyGate.Release();
         }
+    }
+
+    private static void CleanFinishedBootstraps(string stagingRoot)
+    {
+        if (!Directory.Exists(stagingRoot)) return;
+        try
+        {
+            foreach (var directory in new DirectoryInfo(stagingRoot).EnumerateDirectories())
+            {
+                if (!Guid.TryParseExact(directory.Name, "N", out _) || directory.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                if (!File.Exists(Path.Combine(directory.FullName, "finished"))) continue;
+                TryDeleteDirectory(directory.FullName);
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static void TryDeleteDirectory(string path)

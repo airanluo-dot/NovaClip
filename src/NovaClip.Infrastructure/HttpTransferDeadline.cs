@@ -13,7 +13,8 @@ internal sealed class HttpTransferDeadline
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(Timeout);
         try { return await operation(deadline.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested &&
+            (deadline.IsCancellationRequested || exception.InnerException is TimeoutException))
         { throw new TimeoutException("The download server stopped responding.", exception); }
     }
 }

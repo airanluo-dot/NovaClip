@@ -18,6 +18,7 @@ public sealed class DownloadBandwidthLimiter
         if (bytesPerSecond is < 0 or > 1_073_741_824) throw new ArgumentOutOfRangeException(nameof(bytesPerSecond));
         lock (_gate)
         {
+            if (_rate == bytesPerSecond) return;
             _rate = bytesPerSecond;
             _tokens = Math.Max(1, _rate / 10d);
             _updated = Stopwatch.GetTimestamp();

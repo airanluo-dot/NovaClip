@@ -29,6 +29,7 @@ public static class PortablePackageExtractor
         EnsureDirectoryIsSafe(destinationRoot);
 
         using var archive = ZipFile.OpenRead(archivePath);
+        if (archive.Entries.Count > MaxEntries) throw new InvalidDataException("The update archive contains too many entries.");
         var entries = new List<(ZipArchiveEntry Entry, string RelativePath, bool IsDirectory)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long total = 0;
@@ -68,20 +69,16 @@ public static class PortablePackageExtractor
             if (fullPath.Length > 32_000) throw new InvalidDataException("The update archive contains an overlong path.");
         }
 
-        if (entries.Count > MaxEntries) throw new InvalidDataException("The update archive contains too many entries.");
         EnsureDiskSpace(destinationRoot, total);
 
         foreach (var item in entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var fullPath = ResolveSafe(destinationRoot, item.RelativePath);
-            if (item.IsDirectory)
-            {
-                EnsureDirectoryFor(destinationRoot, item.RelativePath);
-                continue;
-            }
+            var directory = item.IsDirectory ? fullPath : Path.GetDirectoryName(fullPath)!;
+            EnsureDirectory(destinationRoot, directory);
+            if (item.IsDirectory) continue;
 
-            EnsureDirectoryFor(destinationRoot, item.RelativePath);
             await using var input = item.Entry.Open();
             await using var output = new FileStream(
                 fullPath,
@@ -158,14 +155,11 @@ public static class PortablePackageExtractor
         return candidate;
     }
 
-    private static void EnsureDirectoryFor(string root, string relative)
+    private static void EnsureDirectory(string root, string directory)
     {
-        var directory = Path.GetDirectoryName(ResolveSafe(root, relative));
-        if (string.IsNullOrWhiteSpace(directory)) throw new InvalidDataException("The update archive entry has no directory.");
-        var rootFull = NormalizeRoot(root);
-        var relativeDirectory = Path.GetRelativePath(rootFull, directory);
+        var relativeDirectory = Path.GetRelativePath(root, directory);
         if (relativeDirectory is "." or "") return;
-        var current = rootFull;
+        var current = root;
         foreach (var segment in relativeDirectory.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
         {
             current = Path.Combine(current, segment);

@@ -43,35 +43,36 @@ namespace NovaClip.Infrastructure.Tests
             Assert.Null(await pending);
         }
 
+        [Fact]
+        public async Task OlderCheckCannotOverwriteANewerCheck()
+        {
+            var service = new HeldUpdateService();
+            using var coordinator = CreateCoordinator(service);
+            var firstResponse = service.Finish;
+            var first = coordinator.CheckAsync();
+            service.Finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var second = coordinator.CheckAsync();
+            var newer = new AppUpdateInfo("3.0.0", false, null, null, []);
+            var older = new AppUpdateInfo("2.0.0", false, null, null, []);
+
+            service.Finish.SetResult(newer);
+            Assert.Same(newer, await second);
+            firstResponse.SetResult(older);
+            Assert.Same(older, await first);
+            Assert.Same(newer, coordinator.LatestUpdate);
+        }
+
         private static WindowsUpdateCoordinator CreateCoordinator(IUpdateService service) =>
-            new(service, new WindowsSettingsStore(), "1.0.0-beta.9", true,
-                _ => Task.CompletedTask, () => { });
+            new(service, new WindowsSettingsStore(), "1.0.0-beta.9", true, () => { });
 
         private sealed class HeldUpdateService : IUpdateService
         {
-            public readonly TaskCompletionSource<AppUpdateInfo?> Finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public TaskCompletionSource<AppUpdateInfo?> Finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public CancellationToken Token;
             public string? Version;
             public Task<AppUpdateInfo?> CheckForUpdateAsync(string version, UpdateChannel channel, CancellationToken cancellationToken = default)
             { Token = cancellationToken; Version = version; return Finish.Task; }
             public Task<string> DownloadAssetAsync(AppUpdateAsset asset, string path, IProgress<double>? progress = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         }
-    }
-}
-
-// Compile the actual coordinator with narrow host stubs; no WinUI runtime is required
-// to reproduce its semaphore/CTS shutdown race.
-namespace NovaClip.App
-{
-    public sealed class WindowsSettingsStore
-    {
-        public UpdateChannel UpdateChannel { get; set; } = UpdateChannel.Preview;
-        public bool AutoCheckUpdates { get; set; } = true;
-        public string? FfmpegPath { get; set; }
-    }
-    internal static class StartupDiagnostics
-    {
-        public static void Warning(string message, Exception ex) { }
-        public static void Info(string message) { }
     }
 }

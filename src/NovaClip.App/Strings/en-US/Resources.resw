@@ -37,4 +37,8 @@
   <data name="Detection_Waiting" xml:space="preserve"><value>Waiting for the current video identity…</value></data>
   <data name="Detection_Expired" xml:space="preserve"><value>Media links expired. Play or refresh the current video again.</value></data>
   <data name="Download_FfmpegRequired" xml:space="preserve"><value>Configure FFmpeg in Settings before downloading DASH audio/video or DURL media.</value></data>
+  <data name="Update_Install.Content" xml:space="preserve"><value>Download, install and restart</value></data>
+  <data name="Update_Installing" xml:space="preserve"><value>Preparing to install NovaClip {0}…</value></data>
+  <data name="History_Retry.Content" xml:space="preserve"><value>Retry</value></data>
+  <data name="History_LoadFailed" xml:space="preserve"><value>Download history could not be loaded.</value></data>
 </root>

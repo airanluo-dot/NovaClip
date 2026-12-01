@@ -16,6 +16,20 @@ public sealed class CoreTests
     }
 
     [Fact]
+    public void LongFileNamesKeepExtensionAndWholeUnicodeCharacters()
+    {
+        var prefix = new string('x', 175);
+        var result = new FileNameSanitizer().Sanitize(prefix + "🎵more.mp4");
+        Assert.Equal(prefix + ".mp4", result);
+    }
+
+    [Fact]
+    public void EmptyNameUsesASanitizedFallback()
+    {
+        Assert.Equal("folder_name", new FileNameSanitizer().Sanitize("...", "folder/name"));
+    }
+
+    [Fact]
     public void StateMachineRejectsIllegalTransition()
     {
         Assert.False(DownloadTaskStateMachine.CanTransition(DownloadTaskState.Completed, DownloadTaskState.Queued));

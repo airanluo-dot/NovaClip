@@ -6,6 +6,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/NovaClip.App/Services/WindowsUpdateCoordinator.cs" Link="WindowsUpdateCoordinator.cs" />
+    <Compile Include="../../src/NovaClip.App/Services/WindowsSettingsStore.cs" Link="WindowsSettingsStore.cs" />
+    <Compile Include="../../src/NovaClip.App/Services/StartupDiagnostics.cs" Link="StartupDiagnostics.cs" />
     <Compile Include="../../src/NovaClip.App/Services/WindowsFfmpegService.cs" Link="WindowsFfmpegService.cs" />
     <ProjectReference Include="..\..\src\NovaClip.Infrastructure\NovaClip.Infrastructure.csproj" />
     <PackageReference Include="xunit" />

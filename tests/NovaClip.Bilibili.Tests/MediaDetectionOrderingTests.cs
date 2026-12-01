@@ -1,3 +1,4 @@
+using NovaClip.App;
 using NovaClip.Contracts;
 using NovaClip.Core;
 using Xunit;
@@ -32,6 +33,32 @@ public sealed class MediaDetectionOrderingTests
         Assert.Equal(2, media.QualityOptions.Count);
         Assert.Equal(2, media.Tracks.Count(track => track.Type == TrackType.Video));
         Assert.NotNull(media.AudioTrack);
+    }
+
+    [Theory]
+    [InlineData("HEVC", "Player", "hvc1.1.6", 64)]
+    [InlineData("AV1", "Highest", "av01.0.04", 80)]
+    [InlineData("HEVC", "Highest", "hev1.1.6", 80)]
+    public async Task SelectsAdvertisedPlayerQualityAndStandardCodecNames(string codec, string quality, string expectedCodec, int expectedQuality)
+    {
+        const string json = """
+            {"data":{"quality":64,"dash":{"video":[
+              {"id":80,"codecs":"avc1","base_url":"https://media.example/avc"},
+              {"id":80,"codecs":"av01.0.04","base_url":"https://media.example/av1"},
+              {"id":80,"codecs":"hev1.1.6","base_url":"https://media.example/hevc"},
+              {"id":64,"codecs":"hvc1.1.6","base_url":"https://media.example/hvc"}
+            ]}}}
+            """;
+        var detector = new MediaDetectionCoordinator([]);
+        var generation = detector.BeginNavigation(new Uri(VideoUrl));
+        detector.UpdatePageContext(Context(101));
+        await detector.ObserveAsync(Observation(generation, 101) with { Json = json });
+        detector.UpdatePageContext(Context(101) with { Title = "Updated title" });
+        var media = Assert.IsType<MediaDescriptor>(detector.Snapshot.Media);
+        Assert.Equal(64, media.PlayerQualityId);
+        var track = BrowserTrackSelection.Select(media.Tracks, codec, quality, media.PlayerQualityId);
+        Assert.Equal(expectedCodec, track!.Codec);
+        Assert.Equal(expectedQuality, track.QualityId);
     }
 
     [Fact]
@@ -130,6 +157,21 @@ public sealed class MediaDetectionOrderingTests
     }
 
     [Fact]
+    public async Task VideoOnlyNetworkEvidenceCannotBeRelabeledAsTheCurrentPart()
+    {
+        var detector = new MediaDetectionCoordinator([]);
+        var secondPart = VideoUrl + "?p=2";
+        var generation = detector.BeginNavigation(new Uri(secondPart));
+        var withoutCid = Observation(generation, 101) with { Endpoint = new Uri("https://api.bilibili.com/x/player/playurl?bvid=BV1ab411c7mD") };
+        await detector.ObserveAsync(withoutCid);
+        Assert.Null(detector.Snapshot.Media);
+        detector.UpdatePageContext(Context(102) with { PageUrl = secondPart, PageNumber = 2 });
+        Assert.Null(detector.Snapshot.Media);
+        await detector.ObserveAsync(Observation(generation, 102));
+        Assert.Equal(102, Assert.IsType<MediaDescriptor>(detector.Snapshot.Media).Cid);
+    }
+
+    [Fact]
     public async Task PendingPrefetchedOtherPartIsDiscardedWhenCurrentCidArrives()
     {
         var detector = new MediaDetectionCoordinator([]);
@@ -149,6 +191,9 @@ public sealed class MediaDetectionOrderingTests
         await detector.ObserveAsync(Observation(generation, 101) with { Json = "{\"code\":-101}" });
         Assert.Equal(MediaDetectionState.PermissionDenied, detector.Snapshot.State);
         Assert.Equal("RESOLVE_LOGIN_REQUIRED", detector.Snapshot.ErrorCode);
+        await detector.ObserveAsync(Observation(generation, 101) with { Endpoint = new Uri("https://api.bilibili.com/x/player/playurl") });
+        detector.CompleteObservation(generation);
+        Assert.Equal(MediaDetectionState.PermissionDenied, detector.Snapshot.State);
         await detector.ObserveAsync(Observation(generation, 101));
         Assert.Equal(MediaDetectionState.Ready, detector.Snapshot.State);
         Assert.Null(detector.Snapshot.ErrorCode);

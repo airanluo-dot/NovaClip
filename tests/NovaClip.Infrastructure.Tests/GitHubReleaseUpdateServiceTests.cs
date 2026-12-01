@@ -1,4 +1,5 @@
 using NovaClip.Infrastructure;
+using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -61,6 +62,51 @@ public sealed class GitHubReleaseUpdateServiceTests
         {
             DeleteRoot(root);
         }
+    }
+
+    [Fact]
+    public async Task StableCheckFindsReleaseOnLaterPageAndSkipsPrereleaseTags()
+    {
+        using var client = new HttpClient(new PagedReleaseHandler());
+        using var service = new GitHubReleaseUpdateService(client, token: "fixture");
+        var update = await service.CheckForUpdateAsync("1.0.0", UpdateChannel.Stable);
+
+        Assert.Equal("2.0.0", update?.Version);
+        Assert.Null(client.DefaultRequestHeaders.Authorization);
+    }
+
+    private sealed class PagedReleaseHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Assert.Equal("fixture", request.Headers.Authorization?.Parameter);
+            var first = request.RequestUri!.Query.EndsWith("page=1", StringComparison.Ordinal);
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(first
+                    ? """[{"tag_name":"3.0.0-beta.2","prerelease":false}]"""
+                    : """[{"tag_name":"2.0.0","prerelease":false}]""")
+            };
+            if (first) response.Headers.Add("Link", """<https://api.github.com/repos/example/test/releases?page=2>; rel="next" """);
+            return Task.FromResult(response);
+        }
+    }
+
+    [Fact]
+    public async Task ExtractsExplicitEmptyDirectories()
+    {
+        var root = CreateRoot();
+        try
+        {
+            var zip = Path.Combine(root, "portable.zip");
+            using (var archive = ZipFile.Open(zip, ZipArchiveMode.Create)) archive.CreateEntry("assets/empty/");
+            var output = Path.Combine(root, "extracted");
+
+            await PortablePackageExtractor.ExtractAsync(zip, output);
+
+            Assert.True(Directory.Exists(Path.Combine(output, "assets", "empty")));
+        }
+        finally { DeleteRoot(root); }
     }
 
     private static string CreateRoot()

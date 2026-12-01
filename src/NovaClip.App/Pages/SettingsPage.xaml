@@ -80,7 +80,7 @@
                         <RadioButton x:Uid="Settings_Stable" Tag="Stable" />
                         <RadioButton x:Uid="Settings_Preview" Tag="Preview" />
                     </RadioButtons>
-                    <Button x:Uid="Settings_CheckUpdate" Click="CheckUpdate_Click" HorizontalAlignment="Left" />
+                    <Button x:Name="CheckUpdateButton" x:Uid="Settings_CheckUpdate" Click="CheckUpdate_Click" HorizontalAlignment="Left" />
                 <HyperlinkButton x:Uid="Settings_OpenReleases" NavigateUri="https://github.com/airanluo-dot/NovaClip/releases" HorizontalAlignment="Left" />
                 </StackPanel>
             </Expander>

@@ -21,7 +21,7 @@
 [Setup]
 AppId={{BCF1B1C6-7D05-4E41-8A51-1B401ECF07E1}
 AppName={#ProductName}
-AppVersion={#ProductVersion}
+AppVersion={#DisplayVersion}
 AppVerName={#ProductName} {#DisplayVersion}
 AppPublisher={#ProductPublisher}
 DefaultDirName={localappdata}\\NovaClip\\App
@@ -41,6 +41,7 @@ SetupIconFile=..\\assets\\icons\\NovaClip.ico
 UninstallDisplayIcon={app}\\{#ProductExe}
 VersionInfoVersion={#ProductVersion}
 VersionInfoProductVersion={#ProductVersion}
+VersionInfoProductTextVersion={#DisplayVersion}
 VersionInfoDescription=NovaClip Bilibili native Windows download manager
 
 [Languages]

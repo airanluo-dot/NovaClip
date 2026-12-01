@@ -14,4 +14,13 @@ if ($xamlViolations) { $xamlViolations | ForEach-Object { Write-Error $_ }; thro
 $codePattern = '\.(Text|Content|Title)\s*=\s*"[^"\r\n]+"'
 $codeViolations = Get-ChildItem (Join-Path $root "src\NovaClip.App\Pages") -Recurse -Filter *.cs | Select-String -Pattern $codePattern
 if ($codeViolations) { $codeViolations | ForEach-Object { Write-Error $_ }; throw "LOCALIZATION_CODE_LITERAL" }
+$sourceFiles = Get-ChildItem (Join-Path $root "src\NovaClip.App") -Recurse -File -Filter *.cs |
+    Where-Object { $_.FullName -notmatch '[\\/](bin|obj)[\\/]' }
+foreach ($file in $sourceFiles) {
+    $source = Get-Content -LiteralPath $file.FullName -Raw
+    foreach ($match in [regex]::Matches($source, '\.GetString\(\s*"([\w./-]+)"\s*\)')) {
+        $key = $match.Groups[1].Value.Replace('/', '.')
+        if ($key -notin $enKeys) { throw "LOCALIZATION_LOOKUP_MISSING:$key ($($file.Name))" }
+    }
+}
 Write-Host "Localization gates passed: $($zhKeys.Count) keys."

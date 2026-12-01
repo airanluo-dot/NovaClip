@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace NovaClip.Updater;
 
@@ -15,7 +17,8 @@ internal static class Program
         try
         {
             if (!UpdaterOptions.TryParse(args, out var options)) return InvalidArguments;
-            return Run(options);
+            try { return Run(options); }
+            finally { if (options.Bootstrap) CleanStagedPackage(options); }
         }
         catch (Exception exception)
         {
@@ -27,6 +30,22 @@ internal static class Program
     private static int Run(UpdaterOptions options)
     {
         if (!options.Bootstrap) return StartBootstrap(options);
+        if (!IsSafeDirectory(options.TargetDirectory)) return InvalidPath;
+        var target = Normalize(options.TargetDirectory).ToUpperInvariant();
+        var mutexName = "NovaClip.Update." + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(target)));
+        using var mutex = new Mutex(false, mutexName);
+        try
+        {
+            try { if (!mutex.WaitOne(0)) return UpdateFailed; }
+            catch (AbandonedMutexException) { /* An interrupted update left a recovery journal. */ }
+            try { return ApplyAfterExit(options); }
+            finally { mutex.ReleaseMutex(); }
+        }
+        catch (UnauthorizedAccessException) { return UpdateFailed; }
+    }
+
+    private static int ApplyAfterExit(UpdaterOptions options)
+    {
         if (!WaitForProcess(options.ProcessId)) return UpdateFailed;
 
         if (options.InstallerPath is not null)
@@ -61,6 +80,30 @@ internal static class Program
             try { transaction?.Rollback(); } catch { }
             return UpdateFailed;
         }
+    }
+
+    private static void CleanStagedPackage(UpdaterOptions options)
+    {
+        // The coordinator runs this executable from its own unique staging directory.
+        // Direct command-line invocations retain their caller-owned source files.
+        var stage = Path.GetDirectoryName(Environment.ProcessPath);
+        var stagingRoot = Path.Combine(Path.GetTempPath(), "NovaClip", "updates");
+        if (stage is null || !Guid.TryParseExact(Path.GetFileName(stage), "N", out _) ||
+            !string.Equals(Path.GetDirectoryName(stage), stagingRoot, StringComparison.OrdinalIgnoreCase) ||
+            HasReparsePoint(stage)) return;
+
+        try
+        {
+            var extracted = Path.Combine(stage, "extracted");
+            if (string.Equals(options.SourceDirectory, extracted, StringComparison.OrdinalIgnoreCase) &&
+                Directory.Exists(extracted) && !HasReparsePoint(extracted)) Directory.Delete(extracted, recursive: true);
+            var installer = options.InstallerPath;
+            if (installer is not null && installer.EndsWith("-setup.exe", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(Path.GetDirectoryName(installer), stage, StringComparison.OrdinalIgnoreCase)) File.Delete(installer);
+            File.WriteAllText(Path.Combine(stage, "finished"), string.Empty);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static int StartBootstrap(UpdaterOptions options)

@@ -23,6 +23,14 @@ public sealed class AdaptiveDownloadSchedulerTests
         { Interlocked.Increment(ref active);try { await Task.Delay(Timeout.Infinite,stop.Token); }finally{Interlocked.Decrement(ref active);} },()=>0,stop.Token);
         stop.Cancel();await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>task);Assert.Equal(0,active);
     }
+    [Fact]
+    public async Task CancelledWorkersDoNotLeaveTheSchedulerWaitingForProgress()
+    {
+        var run = AdaptiveDownloadScheduler.RunAsync(20, 8,
+            _ => Task.FromCanceled(new CancellationToken(canceled: true)), () => 0, CancellationToken.None);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(TimeSpan.FromSeconds(2)));
+    }
+
     [Fact] public async Task SingleConnectionNeverOverlaps()
     {
         int active=0,count=0;

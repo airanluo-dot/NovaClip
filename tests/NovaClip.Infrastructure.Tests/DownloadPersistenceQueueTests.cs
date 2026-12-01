@@ -68,6 +68,26 @@ public sealed class DownloadPersistenceQueueTests
     }
 
     [Fact]
+    public async Task PreviousRunCannotReplaceNewerRunAfterClockChange()
+    {
+        var repository = new RecordingRepository();
+        await using var worker = new DownloadPersistenceWorker(repository);
+        var now = DateTimeOffset.UtcNow;
+        var current = new DownloadTaskSnapshot
+        {
+            Id = Guid.NewGuid(), PageUrl = "https://cdn.example/file", Title = "resumed", OutputPath = "file.bin",
+            State = DownloadTaskState.DownloadingFile, RunId = 3, CreatedAt = now, UpdatedAt = now
+        };
+        await worker.EnqueueCriticalAsync(current);
+        await worker.EnqueueCriticalAsync(current with { RunId = 2, UpdatedAt = now.AddHours(1) });
+        worker.EnqueueProgress(current with { DownloadedBytes = 5, UpdatedAt = now.AddSeconds(1) });
+        worker.EnqueueProgress(current with { RunId = 2, UpdatedAt = now.AddHours(1) });
+        await worker.DrainAsync(TimeSpan.FromSeconds(5));
+        Assert.All(repository.Writes, snapshot => Assert.Equal(3, snapshot.RunId));
+        Assert.Equal(5, repository.Writes.Last().DownloadedBytes);
+    }
+
+    [Fact]
     public async Task FailedProgressWritesBackOffAndCanRecover()
     {
         var repository = new RecordingRepository { FailWrites = true };

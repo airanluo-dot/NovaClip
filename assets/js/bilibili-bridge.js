@@ -42,6 +42,7 @@
   let active = true;
   let routeKey = null;
   let routeRevision = 0;
+  let initialRoute = true;
   let observedCid = null;
   let identityRevision = 0;
   let timers = [];
@@ -63,6 +64,7 @@
   function syncRoute() {
     const current = route();
     if (current.key === routeKey) return current;
+    if (routeKey !== null) initialRoute = false;
     routeKey = current.key;
     routeRevision++;
     observedCid = null;
@@ -244,7 +246,7 @@
     const result = { code, data: copy(data, 0) };
     // Restrictions can live on an envelope above video_info. Retain safe markers
     // so selecting a nested playback object cannot discard native DRM checks.
-    const drm = chain.find((value) => value.is_drm === true || Number(value.is_drm) > 0);
+    const drm = chain.find((value) => value.is_drm === true || String(value.is_drm).toLowerCase() === "true" || Number(value.is_drm) > 0);
     const technology = chain.find((value) => Number(value.drm_tech_type) > 0);
     if (drm) result.data.is_drm = true;
     if (technology) result.data.drm_tech_type = Number(technology.drm_tech_type);
@@ -264,7 +266,7 @@
     // New object references after an SPA switch can still be late results from
     // the previous video. Only the original document's playback state may use
     // route provenance without an explicit CID; later data needs its own ID.
-    if (source !== "apiFallback" && !explicitCid && (!origin || origin.revision !== 1 || origin.key !== routeKey || identityRevision !== 1)) return false;
+    if (source !== "apiFallback" && !explicitCid && (!initialRoute || !origin || origin.revision !== 1 || origin.key !== routeKey || identityRevision !== 1)) return false;
     if (!origin) playbackOrigins.set(root, { key: routeKey, revision: routeRevision });
     try {
       const playUrl = boundedPlayback(chain, data);
@@ -390,6 +392,7 @@
     syncRoute();
     const revision = routeRevision;
     for (const timer of timers) window.clearTimeout(timer);
+    eventProbeScheduled = false;
     timers = [0, 250, 1200, 3500].map((delay, index) => window.setTimeout(() => {
       if (revision !== routeRevision) return;
       if (index === 3) void probeMedia(true);

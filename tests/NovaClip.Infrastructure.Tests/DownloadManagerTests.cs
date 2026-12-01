@@ -173,6 +173,8 @@ public sealed class DownloadManagerTests
             var result = await completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             Assert.Equal(2, engine.Attempts);
+            Assert.Null(result.ErrorCode);
+            Assert.Null(result.ErrorMessage);
             Assert.Equal(new byte[] { 1 }, await File.ReadAllBytesAsync(result.OutputPath));
         }
         finally
@@ -181,6 +183,123 @@ public sealed class DownloadManagerTests
             await manager.ShutdownAsync(TimeSpan.FromSeconds(5));
             DeleteRoot(root);
         }
+    }
+
+    [Fact]
+    public async Task PausedQueuedDownloadSurvivesRestartWithItsOriginalPathAndRunId()
+    {
+        var root = CreateRoot();
+        try
+        {
+            using var repository = new SqliteDownloadTaskRepository(Path.Combine(root, "tasks.db"));
+            await repository.InitializeAsync();
+            var queued = CreateVideoRequest(root) with { OutputFileName = "queued.mp4" };
+            await using (var first = new DownloadManager(new CancellationEngine(), repository: repository, maxConcurrentTasks: 1))
+            {
+                await first.EnqueueAsync(CreateVideoRequest(root));
+                await first.EnqueueAsync(queued);
+                await first.PauseAsync(queued.TaskId);
+            }
+
+            var paused = await repository.GetAsync(queued.TaskId);
+            Assert.NotNull(paused);
+            Assert.Equal(DownloadTaskState.Paused, paused.State);
+            Assert.Equal(1, paused.TotalBytes);
+            await using var second = new DownloadManager(new StagingEngine(), repository: repository);
+            await second.RestoreAsync();
+            var completed = new TaskCompletionSource<DownloadTaskSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            second.TaskChanged += (_, snapshot) =>
+            {
+                if (snapshot.Id == queued.TaskId && snapshot.State == DownloadTaskState.Completed) completed.TrySetResult(snapshot);
+            };
+            await second.ResumeAsync(queued.TaskId);
+            var result = await completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(paused.RunId + 1, result.RunId);
+            Assert.Equal(paused.OutputPath, result.OutputPath);
+            Assert.True(File.Exists(result.OutputPath));
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Fact]
+    public async Task PauseFromFirstQueuedNotificationStopsTheAdmittedTask()
+    {
+        var root = CreateRoot();
+        try
+        {
+            var engine = new CancellationEngine();
+            await using var manager = new DownloadManager(engine);
+            var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.TaskChanged += (_, snapshot) =>
+            {
+                if (snapshot.State == DownloadTaskState.Queued) _ = manager.PauseAsync(snapshot.Id);
+                if (snapshot.State == DownloadTaskState.Paused) paused.TrySetResult();
+            };
+            await manager.EnqueueAsync(CreateVideoRequest(root));
+            await paused.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(0, engine.Attempts);
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Fact]
+    public async Task PausingAtFinalizationLeavesAResumableTask()
+    {
+        var root = CreateRoot();
+        try
+        {
+            await using var manager = new DownloadManager(new StagingEngine());
+            var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.TaskChanged += (_, snapshot) =>
+            {
+                if (snapshot.State == DownloadTaskState.Finalizing && snapshot.RunId == 1) _ = manager.PauseAsync(snapshot.Id);
+                if (snapshot.State == DownloadTaskState.Paused) paused.TrySetResult();
+                if (snapshot.State == DownloadTaskState.Completed) completed.TrySetResult();
+            };
+            var id = await manager.EnqueueAsync(CreateVideoRequest(root));
+            await paused.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await manager.ResumeAsync(id);
+            await completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(File.Exists(Assert.Single(manager.GetTasks()).OutputPath));
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Fact]
+    public async Task SecondaryOutputFailureDoesNotCommitTheVideoOrMarkTheTaskComplete()
+    {
+        var root = CreateRoot();
+        try
+        {
+            using var reservations = new DeniedAudioReservation();
+            await using var manager = new DownloadManager(new DashStagingEngine(), reservations: reservations);
+            var terminal = new TaskCompletionSource<DownloadTaskSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.TaskChanged += (_, value) =>
+            {
+                if (value.State is DownloadTaskState.Completed or DownloadTaskState.Failed) terminal.TrySetResult(value);
+            };
+            var request = CreateVideoRequest(root);
+            var audio = new MediaTrack { Type = TrackType.Audio, TrackId = "audio", Urls = request.VideoTrack!.Urls };
+            await manager.EnqueueAsync(request with { AudioTrack = audio });
+            var result = await terminal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(DownloadTaskState.Failed, result.State);
+            Assert.False(File.Exists(result.OutputPath));
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    private sealed class DeniedAudioReservation : IOutputReservationService
+    {
+        private readonly OutputReservationService _inner = new();
+        public Task<OutputReservation> ReserveAsync(Guid id, string directory, string name, CancellationToken cancellationToken = default) =>
+            name.EndsWith("-audio.m4a", StringComparison.Ordinal) ? throw new IOException("Disk unavailable") :
+                _inner.ReserveAsync(id, directory, name, cancellationToken);
+        public Task<OutputReservation> CommitAsync(OutputReservation reservation, string stagingPath, CancellationToken cancellationToken = default) =>
+            _inner.CommitAsync(reservation, stagingPath, cancellationToken);
+        public Task ReleaseAsync(OutputReservation reservation, CancellationToken cancellationToken = default) =>
+            _inner.ReleaseAsync(reservation, cancellationToken);
+        public void Dispose() => _inner.Dispose();
     }
 
     [Fact]

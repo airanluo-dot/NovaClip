@@ -15,7 +15,7 @@ try { $report = $jsonText | ConvertFrom-Json } catch { throw "SBOM_PACKAGE_INVEN
 $components = @{}
 foreach ($project in @($report.projects)) {
     foreach ($framework in @($project.frameworks)) {
-        foreach ($package in @($framework.topLevelPackages)) {
+        foreach ($package in (@($framework.topLevelPackages) + @($framework.transitivePackages))) {
             $id = [string]$package.id
             $version = [string]$package.resolvedVersion
             if ([string]::IsNullOrWhiteSpace($id) -or [string]::IsNullOrWhiteSpace($version)) { continue }
@@ -27,23 +27,6 @@ foreach ($project in @($report.projects)) {
                 version = $version
                 purl = "pkg:nuget/" + [Uri]::EscapeDataString($id) + "@" + [Uri]::EscapeDataString($version)
                 scope = "required"
-            }
-        }
-
-        foreach ($package in @($framework.transitivePackages)) {
-            $id = [string]$package.id
-            $version = [string]$package.resolvedVersion
-            if ([string]::IsNullOrWhiteSpace($id) -or [string]::IsNullOrWhiteSpace($version)) { continue }
-            $key = $id + "@" + $version
-            if (-not $components.ContainsKey($key)) {
-                $components[$key] = [ordered]@{
-                    type = "library"
-                    "bom-ref" = "pkg:nuget/" + $id + "@" + $version
-                    name = $id
-                    version = $version
-                    purl = "pkg:nuget/" + [Uri]::EscapeDataString($id) + "@" + [Uri]::EscapeDataString($version)
-                    scope = "optional"
-                }
             }
         }
     }
