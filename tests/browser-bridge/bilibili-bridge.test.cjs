@@ -590,6 +590,22 @@ test("bootstrap replay never claims freshness, and changed content retains its f
   assert.deepEqual(h.messages.filter(message => message.type === "playbackObserved").map(message => message.payload.id), [mark]);
 });
 
+test("an older unchanged object returning after two updates cannot replace the newest URLs", async () => {
+  const h = harness({state: state(), playinfo: playback(101)});
+  const second = playback(101, "https://media.example.test/second");
+  const newest = playback(101, "https://media.example.test/newest");
+  h.window.__playinfo__ = second;
+  await h.window.__novaClipProbeMedia();
+  h.window.__playinfo__ = newest;
+  await h.window.__novaClipProbeMedia();
+  const mark = h.media().at(-1).payload.liveId;
+  h.window.__playinfo__ = second;
+  h.window.__PLAYURL_HYDRATE_DATA__ = second;
+  await h.window.__novaClipProbeMedia();
+  assert.equal(h.media().at(-1).payload.liveId, mark);
+  assert.equal(h.media().at(-1).payload.playUrl.data.dash.video[0].base_url, newest.data.dash.video[0].base_url);
+});
+
 test("late bootstrap stays unmarked while CID-proven new hydration and an actual API response have live marks", async () => {
   const h = harness({state: state(), fetch: async () => playback(101)});
   await h.window.__novaClipProbeMedia();

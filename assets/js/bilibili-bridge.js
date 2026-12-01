@@ -297,6 +297,11 @@
       if (source !== "apiFallback") {
         const serialized = JSON.stringify(playUrl), previous = pagePlaybackBySource.get(source);
         const sameSource = previous?.identity === identity;
+        // A page can put an older object back into either global. Weak ownership
+        // keeps its observation with the object without retaining retired globals.
+        if (lastMediaPayload && lastMediaIdentity === identity && origin?.published?.identity === identity &&
+            origin.published.serialized === serialized) return true;
+        if (origin) origin.published = { identity, serialized };
         if (sameSource && (previous.initial === serialized || previous.serialized === serialized)) return true;
         // On the first handshake a bootstrap global may predate a native response.
         // A changed payload or newly hydrated, CID-proven data has independent evidence.
