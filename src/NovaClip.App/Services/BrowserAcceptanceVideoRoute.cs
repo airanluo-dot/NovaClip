@@ -40,6 +40,15 @@ internal static partial class BrowserAcceptanceVideoRoute
             BilibiliMediaIdentity.IsSamePage(source, pageUri) && MatchesRoute(requested, pageUri, page.Bvid, page.Aid);
     }
 
+    internal static bool MatchesHome(string documentPath, string? nativeSource, PageIdentity page)
+    {
+        if (!Uri.TryCreate(nativeSource, UriKind.Absolute, out var source) || !IsTrustedVideoOrigin(source) ||
+            source.AbsolutePath != documentPath || !Uri.TryCreate(page.PageUrl, UriKind.Absolute, out var detected) ||
+            !BilibiliMediaIdentity.IsSamePage(source, detected)) return false;
+        return documentPath is "/" or "/en" or "/en/" or "/en-US" or "/en-US/" or
+            "/zh-CN" or "/zh-CN/" or "/zh-TW" or "/zh-TW/";
+    }
+
     internal static bool MatchesRequestedMedia(PageIdentity? page, MediaDescriptor media, Uri requested)
     {
         if (page is not { Cid: > 0 } || page.Cid != media.Cid || page.PageNumber != GetPageNumber(requested) ||

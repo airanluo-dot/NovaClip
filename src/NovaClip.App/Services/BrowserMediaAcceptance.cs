@@ -351,12 +351,13 @@ internal static class BrowserMediaAcceptance
         while (clock.Elapsed < deadline)
         {
             var snapshot = browser.AcceptanceSnapshot;
-            if (browser.IsPageBridgeReady && snapshot.Page is not null &&
-                Uri.TryCreate(snapshot.Page.PageUrl, UriKind.Absolute, out var page) && page.AbsolutePath == "/" &&
-                snapshot.State != MediaDetectionState.Ready && !browser.IsMediaCardReady)
+            if (browser.IsPageBridgeReady && !browser.IsNavigationLoading &&
+                snapshot.Page is { Cid: null, Aid: null, Bvid: null, EpisodeId: null } page &&
+                snapshot.Media is null && snapshot.State != MediaDetectionState.Ready && !browser.IsMediaCardReady)
             {
-                var playback = JsonSerializer.Deserialize<PlaybackEvidence>(await browser.ExecuteAcceptanceScriptAsync(PlaybackScript), JsonOptions);
-                if (playback is { TrustedOrigin: true, Path: "/" })
+                var playback = JsonSerializer.Deserialize<PlaybackEvidence>(await browser.ExecuteAcceptanceScriptAsync(InspectPlaybackScript), JsonOptions);
+                if (playback is { TrustedOrigin: true } && MatchesHome(playback.Path, browser.CurrentDocumentSource, page) &&
+                    browser.AcceptanceSnapshot == snapshot && !browser.IsMediaCardReady)
                 {
                     Record(report, clock, phase + "ClearedMedia", snapshot);
                     report.NavigationChecks.Add(new NavigationEvidence(phase, false, true, snapshot.Page.NavigationGeneration, snapshot.Page.Cid));
@@ -365,6 +366,8 @@ internal static class BrowserMediaAcceptance
             }
             await Task.Delay(250);
         }
+        if (Uri.TryCreate(browser.CurrentDocumentSource, UriKind.Absolute, out var current) && IsTrustedVideoOrigin(current))
+            report.FailedHomeRoute = ClassifyPath(current.AbsolutePath);
         throw new AcceptanceFailure(phase + "_HOME_MEDIA_DID_NOT_CLEAR");
     }
 
@@ -431,6 +434,7 @@ internal static class BrowserMediaAcceptance
         public bool PlaybackObserved { get; set; }
         public PlaybackEvidence? Playback { get; set; }
         public FailedPhaseEvidence? FailedPlaybackPhase { get; set; }
+        public string? FailedHomeRoute { get; set; }
         public DetectionEvidence? FinalDetection { get; set; }
         public MediaEvidence? Media { get; set; }
         public MediaEvidence? InitialMedia { get; set; }

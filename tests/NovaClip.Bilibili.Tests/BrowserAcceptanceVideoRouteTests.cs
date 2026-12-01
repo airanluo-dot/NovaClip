@@ -67,6 +67,22 @@ public sealed class BrowserAcceptanceVideoRouteTests
         }
     }
 
+    [Theory]
+    [InlineData("/", true)]
+    [InlineData("/en/", true)]
+    [InlineData("/zh-CN", true)]
+    [InlineData("/error", false)]
+    [InlineData("/en/video/BV17x411w7KC/", false)]
+    public void RecognizesOnlyTheCommittedStandardOrLocalizedHome(string path, bool expected)
+    {
+        var source = Origin + path;
+        var home = new PageIdentity(source, null, null, null, null, 8);
+        Assert.Equal(expected, BrowserAcceptanceVideoRoute.MatchesHome(path, source, home));
+        Assert.False(BrowserAcceptanceVideoRoute.MatchesHome(path, Origin + Standard, home));
+        Assert.False(BrowserAcceptanceVideoRoute.MatchesHome(path, source, Page(Requested.AbsoluteUri)));
+        Assert.False(BrowserAcceptanceVideoRoute.MatchesHome(path, "https://example.com" + path, home));
+    }
+
     [Fact]
     public void AvRedirectRequiresTheRequestedAidAndTheCurrentBvid()
     {
