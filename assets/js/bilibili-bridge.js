@@ -50,7 +50,14 @@
   let timers = [];
   let request = null;
   let lastContext = "";
-  let lastMedia = "";
+  const pagePlaybackBySource = new Map();
+  let observationId = 0;
+  function markLiveObservation() {
+    const id = ++observationId;
+    send("playbackObserved", { id });
+    return id;
+  }
+  let missingHydrationIdentity = "";
   let lastMediaIdentity = "";
   let lastMediaPayload = null;
   let attempts = new Set();
@@ -85,8 +92,10 @@
     if (request) request.abort();
     request = null;
     attempts = new Set();
-    lastContext = lastMedia = lastMediaIdentity = terminalIdentity = terminalError = "";
+    lastContext = lastMediaIdentity = terminalIdentity = terminalError = "";
     lastMediaPayload = null;
+    pagePlaybackBySource.clear();
+    missingHydrationIdentity = "";
     eventProbeScheduled = false;
     videoEventBudget = 4;
     return current;
@@ -270,7 +279,7 @@
     return result;
   }
 
-  function publishPlayback(root, context, source, endpoint, forceSend = false) {
+  function publishPlayback(root, context, source, endpoint, liveId) {
     if (!complete(context)) return false;
     const selected = playbackData(root);
     if (!selected || !selected.chain.every((value) => matchesEvidence(value, context))) return false;
@@ -284,11 +293,20 @@
     if (!origin) playbackOrigins.set(root, { key: routeKey, revision: routeRevision });
     try {
       const playUrl = boundedPlayback(chain, data);
-      const serialized = JSON.stringify(playUrl), identity = identityKey(context);
-      if (!forceSend && identity === lastMediaIdentity && serialized === lastMedia) return true;
-      lastMedia = serialized;
+      const identity = identityKey(context);
+      if (source !== "apiFallback") {
+        const serialized = JSON.stringify(playUrl), previous = pagePlaybackBySource.get(source);
+        const sameSource = previous?.identity === identity;
+        if (sameSource && (previous.initial === serialized || previous.serialized === serialized)) return true;
+        // On the first handshake a bootstrap global may predate a native response.
+        // A changed payload or newly hydrated, CID-proven data has independent evidence.
+        if (sameSource || (source === "hydrateData" && explicitCid === context.cid && missingHydrationIdentity === identity))
+          liveId = markLiveObservation();
+        pagePlaybackBySource.set(source, { identity, initial: sameSource ? previous.initial : serialized, serialized });
+        if (!liveId && lastMediaIdentity === identity && lastMediaPayload?.liveId && lastMediaPayload.playUrl.code === 0) return true;
+      }
       lastMediaIdentity = identity;
-      lastMediaPayload = { source, endpoint, playUrl };
+      lastMediaPayload = { source, endpoint, playUrl, liveId };
       send("hydrateDataFound", { ...context, ...lastMediaPayload });
       return true;
     } catch (_) {
@@ -310,14 +328,16 @@
       send("pageContextChanged", context);
     }
     const globals = [[window.__playinfo__, "pageData"], [window.__PLAYURL_HYDRATE_DATA__, "hydrateData"]];
+    const before = lastMediaPayload;
+    if (complete(context) && !object(window.__PLAYURL_HYDRATE_DATA__)) missingHydrationIdentity = identityKey(context);
     let found = false;
     for (const [root, source] of globals) {
       if (!object(root)) continue;
       // Remember a global's route even while CID is still being populated.
       if (!playbackOrigins.has(root)) playbackOrigins.set(root, { key: routeKey, revision: routeRevision });
-      found = publishPlayback(root, context, source, undefined, forceSend) || found;
+      found = publishPlayback(root, context, source) || found;
     }
-    if (forceSend && !found && lastMediaPayload && lastMediaIdentity === identityKey(context)) {
+    if (forceSend && lastMediaPayload && lastMediaPayload === before && lastMediaIdentity === identityKey(context)) {
       send("hydrateDataFound", { ...context, ...lastMediaPayload });
       found = true;
     }
@@ -379,19 +399,20 @@
     const deadline = window.setTimeout(() => controller.abort(), 10_000);
     try {
       const response = await window.fetch(endpoint.href, { credentials: "include", signal: controller.signal });
+      if (controller.signal.aborted || revision !== routeRevision || !active) return;
+      const liveId = markLiveObservation();
       const root = await readBoundedResponse(response);
       const latest = readCurrent();
       if (controller.signal.aborted || revision !== routeRevision || !latest || latest.found || identity !== identityKey(latest.context)) return;
       const code = Number(root && root.code) || 0;
       if (code !== 0) {
-        lastMediaPayload = { source: "apiFallback", endpoint: endpoint.href,
+        lastMediaPayload = { source: "apiFallback", endpoint: endpoint.href, liveId,
           playUrl: { code, message: code === -101 ? "Login required" : [-10403, -403, 6002003].includes(code) ? "Permission required" : "Playback API rejected the request", data: {} } };
         lastMediaIdentity = identity;
-        lastMedia = JSON.stringify(lastMediaPayload.playUrl);
         send("hydrateDataFound", { ...latest.context, ...lastMediaPayload });
         finish(latest.context, code === -101 ? "RESOLVE_LOGIN_REQUIRED" :
           [-10403, -403, 6002003].includes(code) ? "RESOLVE_VIP_REQUIRED" : "RESOLVE_PLAYURL_ERROR");
-      } else if (!publishPlayback(root, latest.context, "apiFallback", endpoint.href)) finish(latest.context, "PLAYURL_NOT_FOUND");
+      } else if (!publishPlayback(root, latest.context, "apiFallback", endpoint.href, liveId)) finish(latest.context, "PLAYURL_NOT_FOUND");
     } catch (_) {
       const latest = readCurrent();
       if (revision === routeRevision && latest && identity === identityKey(latest.context) && !latest.found)
@@ -449,8 +470,10 @@
       active = true;
       routeRevision++;
       attempts = new Set();
-      lastContext = lastMedia = lastMediaIdentity = terminalIdentity = terminalError = "";
+      lastContext = lastMediaIdentity = terminalIdentity = terminalError = "";
       lastMediaPayload = null;
+      pagePlaybackBySource.clear();
+      missingHydrationIdentity = "";
       videoEventBudget = 4;
       send("bridgeReady", { url: location.href });
       readCurrent();

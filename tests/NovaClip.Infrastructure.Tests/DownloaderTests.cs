@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using NovaClip.Bilibili;
+using NovaClip.Contracts;
 using NovaClip.Core;
 using NovaClip.Infrastructure;
 using Xunit;
@@ -9,6 +11,54 @@ namespace NovaClip.Infrastructure.Tests;
 
 public sealed class DownloaderTests
 {
+    [Fact]
+    public async Task QueueDownloadsCurrentPlayUrlAfterOlderPageDataIsReplayed()
+    {
+        const string pageUrl = "https://www.bilibili.com/video/BV1ab411c7mD";
+        const string currentUrl = "https://cdn.example/current";
+        static string PlaybackData(string url) => JsonSerializer.Serialize(new
+        {
+            data = new { cid = 101, dash = new { video = new[] { new { id = 80, base_url = url } } } }
+        });
+        var detector = new MediaDetectionCoordinator([]);
+        var generation = detector.BeginNavigation(new Uri(pageUrl));
+        var page = new PageIdentity(pageUrl, "BV1ab411c7mD", 10, 101, null, generation, "Fixture");
+        detector.UpdatePageContext(page);
+        var bootstrap = PlaybackData("https://cdn.example/expired");
+        await detector.ObservePageDataAsync(bootstrap, page, generation);
+        var endpoint = new Uri("https://api.bilibili.com/x/player/playurl?avid=10&cid=101");
+        await detector.ObserveAsync(new PlayUrlObservation(endpoint, PlaybackData(currentUrl), generation, DateTimeOffset.UnixEpoch));
+        await detector.ObservePageDataAsync(bootstrap, page, generation);
+        var media = Assert.IsType<MediaDescriptor>(detector.Snapshot.Media);
+
+        var root = CreateRoot();
+        try
+        {
+            byte[] bytes = [1, 2, 3, 4];
+            var requestedUrls = new List<string>();
+            using var client = new HttpClient(new ResponseHandler(request =>
+            {
+                var url = request.RequestUri!.AbsoluteUri;
+                requestedUrls.Add(url);
+                return url == currentUrl
+                    ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) }
+                    : new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }));
+            await using var queue = new DownloadManager(new HttpRangeDownloader(client));
+            var terminal = new TaskCompletionSource<DownloadTaskSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            queue.TaskChanged += (_, task) =>
+            {
+                if (task.State is DownloadTaskState.Completed or DownloadTaskState.Failed) terminal.TrySetResult(task);
+            };
+            await queue.EnqueueAsync(new DownloadRequest(Guid.NewGuid(), media, media.VideoTrack, null, root, "clip.mp4", new RetryPolicy(1)));
+            var result = await terminal.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(currentUrl, Assert.Single(requestedUrls));
+            Assert.Equal(DownloadTaskState.Completed, result.State);
+            Assert.Equal(bytes, await File.ReadAllBytesAsync(result.OutputPath));
+        }
+        finally { DeleteRoot(root); }
+    }
+
     [Fact]
     public async Task ResumesWith206WithoutAppendingDuplicateBytes()
     {
@@ -292,6 +342,36 @@ public sealed class DownloaderTests
             Assert.Equal(4, await downloader.DownloadTrackAsync(track, path, new RetryPolicy(1), null, null, CancellationToken.None));
             Assert.Equal(2, calls);
             Assert.Equal(new byte[] { 5, 6, 7, 8 }, await File.ReadAllBytesAsync(path));
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Fact]
+    public async Task PartialFileCannotBeResumedAgainstADifferentEscapedRequestTarget()
+    {
+        const string prefix = "https://cdn.example/video?resource=";
+        var root = CreateRoot();
+        try
+        {
+            var file = Path.Combine(root, "video.part");
+            var calls = 0;
+            using var client = new HttpClient(new ResponseHandler(request =>
+            {
+                Assert.Null(request.Headers.Range);
+                byte[] body = ++calls == 1 ? [1, 2] : [5, 6, 7, 8];
+                var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(body) };
+                response.Headers.ETag = new EntityTagHeaderValue("\"fixture\"");
+                response.Content.Headers.ContentLength = 4;
+                return response;
+            }));
+            var downloader = new HttpRangeDownloader(client);
+            Task<long> Get(string resource) => downloader.DownloadTrackAsync(
+                new MediaTrack { Type = TrackType.Video, TrackId = "video", Urls = [new MediaUrlCandidate(prefix + resource)] },
+                file, new RetryPolicy(1), null, null, CancellationToken.None);
+
+            await Assert.ThrowsAnyAsync<IOException>(() => Get("%7b1%7d"));
+            Assert.Equal(4, await Get("%7B1%7D"));
+            Assert.Equal(new byte[] { 5, 6, 7, 8 }, await File.ReadAllBytesAsync(file));
         }
         finally { DeleteRoot(root); }
     }

@@ -244,6 +244,113 @@ public sealed class MediaDetectionOrderingTests
         Assert.EndsWith("?refreshed=1", Assert.IsType<MediaDescriptor>(detector.Snapshot.Media).VideoTrack!.Urls[0].Url);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReplayedPageMediaCannotRollBackNetworkUrls(bool bridgeFallback)
+    {
+        var detector = new MediaDetectionCoordinator([]);
+        var generation = detector.BeginNavigation(new Uri(VideoUrl));
+        detector.UpdatePageContext(Context(101));
+        var original = Observation(generation, 101);
+        Task Replay() => bridgeFallback
+            ? detector.ObserveBridgeResponseAsync(original)
+            : detector.ObservePageDataAsync(original.Json, Context(101), generation);
+
+        await Replay();
+        Assert.Equal(MediaDetectionState.Ready, detector.Snapshot.State);
+        var refreshed = original with { Json = DashJson.Replace("media.example/", "fresh.example/") };
+        await detector.ObserveAsync(refreshed);
+        var current = Assert.IsType<MediaDescriptor>(detector.Snapshot.Media);
+        Assert.Equal("https://fresh.example/video", current.VideoTrack!.Urls[0].Url);
+        await Replay();
+        Assert.Same(current, detector.Snapshot.Media);
+
+        var secondPart = Context(102) with { PageUrl = VideoUrl + "?p=2", PageNumber = 2 };
+        var next = detector.UpdatePageContext(secondPart);
+        await detector.ObservePageDataAsync(original.Json, secondPart, next);
+        Assert.Equal(102, Assert.IsType<MediaDescriptor>(detector.Snapshot.Media).Cid);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NewPageResultCanRefreshMediaWhenNetworkReadersAreBusy(bool apiFallback)
+    {
+        using var session = new BrowserMediaDetectionSession();
+        var generation = session.BeginNavigation(new Uri(VideoUrl));
+        session.UpdatePageContext(Context(101));
+        using var first = session.TryBeginObservation(generation);
+        using var second = session.TryBeginObservation(generation);
+        using var third = session.TryBeginObservation(generation);
+        Assert.Null(session.TryBeginObservation(generation));
+        var initial = Observation(generation, 101) with { ObservedAt = first!.ObservedAt };
+        await session.Detector.ObserveAsync(initial);
+        session.MarkPageObservation(generation, "document", 1);
+        var originalTime = session.GetPageObservationTime(generation, "document", 1)!.Value;
+        var refreshed = initial with {
+            ObservedAt = originalTime, Json = DashJson.Replace("media.example/", "renewed.example/").Replace("\"id\":80", "\"id\":120")
+        };
+        Task Deliver() => apiFallback
+            ? session.Detector.ObserveBridgeResponseAsync(refreshed, true, CancellationToken.None)
+            : session.Detector.ObservePageDataAsync(refreshed.Json, Context(101), generation, originalTime, CancellationToken.None);
+
+        // First successful host delivery may be the handshake replay.
+        await Deliver();
+        var media = Assert.IsType<MediaDescriptor>(session.Detector.Snapshot.Media);
+        Assert.Equal(120, media.VideoTrack!.QualityId);
+        Assert.Equal("https://renewed.example/video", media.VideoTrack.Urls[0].Url);
+        await session.Detector.ObservePageDataAsync(initial.Json, Context(101), generation);
+        Assert.Same(media, session.Detector.Snapshot.Media);
+
+        await session.Detector.ObserveAsync(initial with { ObservedAt = originalTime.AddSeconds(1) });
+        await Deliver();
+        Assert.Equal("https://media.example/video", Assert.IsType<MediaDescriptor>(session.Detector.Snapshot.Media).VideoTrack!.Urls[0].Url);
+        Assert.Null(session.GetPageObservationTime(generation, "another-doc", 1));
+        var next = session.BeginNavigation(new Uri(VideoUrl));
+        Assert.Null(session.GetPageObservationTime(next, "document", 1));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ResponsesKeepTheirArrivalOrderWhileBodiesOrIdentityArePending(bool identityKnown)
+    {
+        var detector = new MediaDetectionCoordinator([]);
+        var generation = detector.BeginNavigation(new Uri(VideoUrl));
+        if (identityKnown) detector.UpdatePageContext(Context(101));
+        var first = Observation(generation, 101);
+        // The latest response confirms the same URLs. Its newer timestamp still
+        // prevents the intermediate response from rolling those URLs back.
+        await detector.ObserveAsync(first);
+        var confirmed = first with { ObservedAt = first.ObservedAt.AddSeconds(2) };
+        await detector.ObserveAsync(confirmed);
+        await detector.ObserveAsync(first with {
+            Json = DashJson.Replace("media.example/", "older.example/"), ObservedAt = first.ObservedAt.AddSeconds(1)
+        });
+        if (!identityKnown) detector.UpdatePageContext(Context(101));
+        var media = Assert.IsType<MediaDescriptor>(detector.Snapshot.Media);
+        Assert.Equal("https://media.example/video", media.VideoTrack!.Urls[0].Url);
+    }
+
+    [Fact]
+    public async Task LaterFailuresAndUnrelatedResponsesCannotSuppressAValidRefresh()
+    {
+        var detector = new MediaDetectionCoordinator([]);
+        var generation = detector.BeginNavigation(new Uri(VideoUrl));
+        detector.UpdatePageContext(Context(101));
+        var first = Observation(generation, 101);
+        await detector.ObserveAsync(first);
+        var unrelated = Observation(generation, 202) with { ObservedAt = first.ObservedAt.AddSeconds(3) };
+        await detector.ObserveAsync(unrelated);
+        await detector.ObserveAsync(first with { Json = """{"code":-101}""", ObservedAt = first.ObservedAt.AddSeconds(2) });
+        await detector.ObserveAsync(first with {
+            Json = DashJson.Replace("media.example/", "newer.example/"), ObservedAt = first.ObservedAt.AddSeconds(1)
+        });
+        var media = Assert.IsType<MediaDescriptor>(detector.Snapshot.Media);
+        Assert.Equal("https://newer.example/video", media.VideoTrack!.Urls[0].Url);
+    }
+
     [Fact]
     public async Task UpdatedSecondaryTrackMetadataIsNotSuppressedAsDuplicate()
     {

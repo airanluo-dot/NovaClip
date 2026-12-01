@@ -6,6 +6,23 @@ namespace NovaClip.Bilibili.Tests;
 
 public sealed class PlayUrlNormalizerTests
 {
+    [Theory]
+    [InlineData("/clip%3c1%3e.m4s?token=%7bpart%7c1%7d&name=%5estart")]
+    [InlineData("/one%2ftwo.m4s?q=a%26b%3Dc%23d&twice=%252f%2526&k=1&k=2")]
+    public void PreservesEscapedHttpRequestTargetInPrimaryAndBackupUrls(string target)
+    {
+        var original = "https://cdn.example" + target;
+        var backup = "https://backup.example" + target;
+        var payload = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            durl = new[] { new { url = original, backup_url = new[] { backup } } }
+        });
+        var result = new PlayUrlNormalizer().Normalize(payload, new PlayUrlContext("https://www.bilibili.com/video/BV1TEST", "Fixture"));
+        var urls = Assert.Single(result.Media!.LegacySegments).Urls;
+        Assert.Equal(new[] { original, backup }, urls.Select(candidate => candidate.Url));
+        Assert.All(urls, candidate => Assert.Equal(target, new Uri(candidate.Url).PathAndQuery));
+    }
+
     [Fact]
     public void NormalizesDashWithCamelCaseBackupsAndQualityMetadata()
     {

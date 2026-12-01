@@ -14,6 +14,7 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
     private readonly object _gate = new();
     private PageIdentity? _page;
     private long _generation;
+    private DateTimeOffset? _latestLiveMediaTime;
     private MediaDetectionSnapshot _snapshot = new(MediaDetectionState.Idle, null, null, null, null, []);
 
     public MediaDetectionCoordinator(IEnumerable<IMediaDetectionStrategy> strategies)
@@ -41,6 +42,7 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
             generation = ++_generation;
             _page = BilibiliMediaIdentity.FromUri(uri, generation);
             _pending.Clear();
+            _latestLiveMediaTime = null;
             snapshot = TransitionLocked(MediaDetectionState.WaitingForPageContext, "MediaDetection.NavigationStarted");
         }
         Publish(snapshot);
@@ -64,6 +66,7 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
             {
                 generation = ++_generation;
                 _pending.Clear();
+                _latestLiveMediaTime = null;
                 _page = page with { NavigationGeneration = generation };
                 snapshot = TransitionLocked(MediaDetectionState.Observing, "MediaDetection.PageContextChanged");
             }
@@ -99,7 +102,17 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
         return accepted;
     }
 
-    public Task ObserveAsync(PlayUrlObservation observation, CancellationToken cancellationToken = default)
+    public Task ObserveAsync(PlayUrlObservation observation, CancellationToken cancellationToken = default) =>
+        ObserveResponseAsync(observation, fresh: true, cancellationToken);
+
+    // A bridge handshake can replay an earlier API fallback with its original endpoint.
+    public Task ObserveBridgeResponseAsync(PlayUrlObservation observation, CancellationToken cancellationToken = default) =>
+        ObserveResponseAsync(observation, fresh: false, cancellationToken);
+
+    public Task ObserveBridgeResponseAsync(PlayUrlObservation observation, bool fresh, CancellationToken cancellationToken) =>
+        ObserveResponseAsync(observation, fresh, cancellationToken);
+
+    private Task ObserveResponseAsync(PlayUrlObservation observation, bool fresh, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(observation);
         cancellationToken.ThrowIfCancellationRequested();
@@ -118,11 +131,15 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
             return Task.CompletedTask;
         }
         var evidence = BilibiliMediaIdentity.FromEndpoint(observation.Endpoint, page.PageUrl, observation.NavigationGeneration);
-        NormalizeObservation(observation.Json, evidence, page, ResolverStrategy.PlayUrlResponse, cancellationToken);
+        NormalizeObservation(observation.Json, evidence, page, ResolverStrategy.PlayUrlResponse,
+            fresh ? observation.ObservedAt : null, cancellationToken);
         return Task.CompletedTask;
     }
 
-    public Task ObservePageDataAsync(string json, PageIdentity evidence, long generation, CancellationToken cancellationToken = default)
+    public Task ObservePageDataAsync(string json, PageIdentity evidence, long generation, CancellationToken cancellationToken = default) =>
+        ObservePageDataAsync(json, evidence, generation, null, cancellationToken);
+
+    public Task ObservePageDataAsync(string json, PageIdentity evidence, long generation, DateTimeOffset? changedAt, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(evidence);
         cancellationToken.ThrowIfCancellationRequested();
@@ -138,7 +155,7 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
             RecordIgnored("MediaDetection.UnrelatedObservationIgnored");
             return Task.CompletedTask;
         }
-        NormalizeObservation(json, evidence with { NavigationGeneration = generation }, page, ResolverStrategy.PageData, cancellationToken);
+        NormalizeObservation(json, evidence with { NavigationGeneration = generation }, page, ResolverStrategy.PageData, changedAt, cancellationToken);
         return Task.CompletedTask;
     }
 
@@ -158,7 +175,8 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
     public void FailObservation(long generation, string errorCode, MediaDetectionState state = MediaDetectionState.Error) =>
         TryAcceptResult(generation, new MediaDetectionResult(false, state, null, null, errorCode));
 
-    private void NormalizeObservation(string json, PageIdentity evidence, PageIdentity page, ResolverStrategy source, CancellationToken cancellationToken)
+    private void NormalizeObservation(string json, PageIdentity evidence, PageIdentity page, ResolverStrategy source,
+        DateTimeOffset? liveObservedAt, CancellationToken cancellationToken)
     {
         var context = new PlayUrlContext(page.PageUrl, page.Title ?? "Bilibili media", evidence.Bvid, evidence.Aid,
             evidence.Cid, evidence.EpisodeId, page.EpisodeTitle, page.IsBangumi, source);
@@ -200,13 +218,13 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
                 // Retain only normalized tracks, not raw response bodies or credentials.
                 // Context arrival reconciles the bounded queue synchronously.
                 if (_pending.Count == PendingObservationLimit) _pending.RemoveAt(0);
-                _pending.Add(new PendingObservation(evidence, result));
+                _pending.Add(new PendingObservation(evidence, result, liveObservedAt));
                 snapshot = _snapshot.State is MediaDetectionState.Ready or MediaDetectionState.PermissionDenied or MediaDetectionState.Unsupported or MediaDetectionState.Error
                     ? AddDiagnosticLocked("MediaDetection.AwaitingIdentity", MediaDetectionState.WaitingForPageContext)
                     : TransitionLocked(MediaDetectionState.WaitingForPageContext, "MediaDetection.AwaitingIdentity");
             }
             else
-                AcceptResultLocked(evidence.NavigationGeneration, result, out snapshot);
+                AcceptResultLocked(evidence.NavigationGeneration, result, out snapshot, liveObservedAt, isPageObservation: liveObservedAt is null);
         }
         Publish(snapshot);
     }
@@ -224,14 +242,15 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
             else if (BilibiliMediaIdentity.HasMatchingEvidence(_page!, pending.Evidence))
             {
                 _pending.RemoveAt(index);
-                AcceptResultLocked(_generation, pending.Result, out snapshot);
+                AcceptResultLocked(_generation, pending.Result, out snapshot, pending.LiveObservedAt, isPageObservation: pending.LiveObservedAt is null);
             }
             else index++;
         }
         return snapshot;
     }
 
-    private bool AcceptResultLocked(long generation, MediaDetectionResult result, out MediaDetectionSnapshot snapshot)
+    private bool AcceptResultLocked(long generation, MediaDetectionResult result, out MediaDetectionSnapshot snapshot,
+        DateTimeOffset? liveObservedAt = null, bool isPageObservation = false)
     {
         if (_page is null || generation != _generation)
         {
@@ -259,6 +278,14 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
                     "MediaDetection.ResolveFailed", errorCode: result.ErrorCode ?? "MEDIA_RESOLVE_FAILED");
             return true;
         }
+        // Only a correlated live response or newly observed page update establishes freshness. A
+        // duplicate also confirms its URLs, even if the descriptor can be retained.
+        if (_latestLiveMediaTime is { } latest && (isPageObservation || liveObservedAt <= latest))
+        {
+            snapshot = AddDiagnosticLocked("MediaDetection.OlderMediaIgnored", MediaDetectionState.Observing);
+            return false;
+        }
+        if (liveObservedAt.HasValue) _latestLiveMediaTime = liveObservedAt;
         var enrichedFingerprint = result.Fingerprint is null ? null : EnrichFingerprint(result.Fingerprint, _page);
         var enrichedMedia = result.Media is MediaDescriptor descriptor ? EnrichMedia(descriptor, _page) : result.Media;
         if (_snapshot.State == MediaDetectionState.Ready && _snapshot.Fingerprint == enrichedFingerprint &&
@@ -331,6 +358,7 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
             _generation++;
             _page = null;
             _pending.Clear();
+            _latestLiveMediaTime = null;
             _diagnostics.Clear();
             _snapshot = new(MediaDetectionState.Idle, null, null, null, null, []);
             snapshot = _snapshot;
@@ -418,5 +446,5 @@ public sealed class MediaDetectionCoordinator : IMediaDetectionCoordinator
         catch (Exception exception) { System.Diagnostics.Debug.WriteLine("NovaClip detection notification failed: " + exception.GetType().Name); }
     }
 
-    private sealed record PendingObservation(PageIdentity Evidence, MediaDetectionResult Result);
+    private sealed record PendingObservation(PageIdentity Evidence, MediaDetectionResult Result, DateTimeOffset? LiveObservedAt);
 }

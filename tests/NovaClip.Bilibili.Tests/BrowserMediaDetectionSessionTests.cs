@@ -11,6 +11,18 @@ public sealed class BrowserMediaDetectionSessionTests
     private static readonly Uri SecondVideo = new("https://www.bilibili.com/video/BV1second/");
 
     [Fact]
+    public void NetworkBodiesCanCompleteInReverseOrderWithoutChangingTheirObservationTimes()
+    {
+        using var session = new BrowserMediaDetectionSession();
+        var generation = session.BeginNavigation(FirstVideo);
+        using var older = session.TryBeginObservation(generation);
+        using var newer = session.TryBeginObservation(generation);
+        Assert.NotNull(older);
+        Assert.NotNull(newer);
+        Assert.True(older.ObservedAt < newer.ObservedAt);
+    }
+
+    [Fact]
     public void IdentityEnrichmentKeepsInFlightObservationAlive()
     {
         using var session = new BrowserMediaDetectionSession();

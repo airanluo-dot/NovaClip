@@ -49,6 +49,7 @@ public sealed partial class BrowserPage : Page, IDisposable
     {
         InitializeComponent();
         Instance = this;
+        QualityCombo.SelectionChanged += (_, _) => UpdateTrackText();
         _detector.StateChanged += Detector_StateChanged;
         NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Required;
         Loaded += BrowserPage_Loaded;
@@ -424,6 +425,13 @@ public sealed partial class BrowserPage : Page, IDisposable
                 message = await Task.Run(() => ParseBridgeMessage(json), parseLease.CancellationToken);
             }
             if (_closed || message is null || _detector.Snapshot.Page?.NavigationGeneration != generation) return;
+            if (message.Type == BilibiliBridgeMessageType.PlaybackObserved)
+            {
+                if (ReadString(message.Payload, "documentId") is { } documentId &&
+                    message.Payload.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number && id.TryGetInt64(out var mark))
+                    _mediaSession.MarkPageObservation(generation, documentId, mark);
+                return;
+            }
             if (message.Type == BilibiliBridgeMessageType.BridgeReady)
             {
                 if (ReadString(message.Payload, "url") is { } url && IsCurrentPageContext(url))
@@ -458,16 +466,18 @@ public sealed partial class BrowserPage : Page, IDisposable
 
             using var lease = _mediaSession.TryBeginObservation(updatedGeneration, isPageData: true);
             if (lease is null) return;
+            var liveTime = message.Payload.TryGetProperty("liveId", out var liveId) && liveId.ValueKind == JsonValueKind.Number &&
+                liveId.TryGetInt64(out var markId) ? _mediaSession.GetPageObservationTime(updatedGeneration, _bridgeDocumentId, markId) : null;
             await Task.Run(async () =>
             {
                 lease.CancellationToken.ThrowIfCancellationRequested();
                 var playUrlJson = playUrl.GetRawText();
                 if (ReadString(message.Payload, "endpoint") is { } endpoint &&
                     Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri))
-                    await _detector.ObserveAsync(new PlayUrlObservation(endpointUri, playUrlJson,
-                        lease.Generation, DateTimeOffset.UtcNow), lease.CancellationToken);
+                    await _detector.ObserveBridgeResponseAsync(new PlayUrlObservation(endpointUri, playUrlJson,
+                        lease.Generation, liveTime ?? lease.ObservedAt), liveTime.HasValue, lease.CancellationToken);
                 else
-                    await _detector.ObservePageDataAsync(playUrlJson, page, lease.Generation, lease.CancellationToken);
+                    await _detector.ObservePageDataAsync(playUrlJson, page, lease.Generation, liveTime, lease.CancellationToken);
             }, lease.CancellationToken);
         }
         catch (OperationCanceledException) { }
@@ -520,7 +530,7 @@ public sealed partial class BrowserPage : Page, IDisposable
                     return;
                 }
                 await _detector.ObserveAsync(new PlayUrlObservation(responseUri, json, generation,
-                    DateTimeOffset.UtcNow), lease.CancellationToken).ConfigureAwait(false);
+                    lease.ObservedAt), lease.CancellationToken).ConfigureAwait(false);
             }, lease.CancellationToken);
         }
         catch (OperationCanceledException)
@@ -586,15 +596,22 @@ public sealed partial class BrowserPage : Page, IDisposable
         IdentityText.Text = media.Bvid ??
             media.EpisodeId?.ToString(CultureInfo.InvariantCulture) ??
             string.Empty;
-        TrackText.Text = videoTracks.Count == 0 && media.LegacySegments.Count > 0
-            ? "DURL · " + media.LegacySegments.Count.ToString(CultureInfo.InvariantCulture) + " segments"
-            : (media.VideoTrack?.Codec ?? "—") + " · " + (media.AudioTrack?.Codec ?? "—");
+        UpdateTrackText();
         AddDownloadButton.IsEnabled =
             videoTracks.Count > 0 ||
             media.AudioTrack is not null ||
             media.LegacySegments.Count > 0;
         MediaDetails.Visibility = Visibility.Visible;
         StartupDiagnostics.Info("MediaDetection.Ready");
+    }
+
+    private void UpdateTrackText()
+    {
+        if (_displayedMedia is not { } media) return;
+        var selected = GetSelectedVideoTrack(media);
+        TrackText.Text = selected is null && media.AudioTrack is null && media.LegacySegments.Count > 0
+            ? "DURL · " + media.LegacySegments.Count.ToString(CultureInfo.InvariantCulture) + " segments"
+            : (selected?.Codec ?? "—") + " · " + (media.AudioTrack?.Codec ?? "—");
     }
 
     private async void AddDownloadButton_Click(object sender, RoutedEventArgs e)

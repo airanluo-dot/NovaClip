@@ -274,7 +274,7 @@ public sealed class PlayUrlNormalizer : IPlayUrlNormalizer
     {
         candidate = null!;
         if (string.IsNullOrWhiteSpace(value) || value.Length > 16_384 || !Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || string.IsNullOrWhiteSpace(uri.Host) || !string.IsNullOrEmpty(uri.UserInfo)) return false;
-        candidate = new MediaUrlCandidate(uri.ToString());
+        candidate = new MediaUrlCandidate(uri.AbsoluteUri);
         return true;
     }
 

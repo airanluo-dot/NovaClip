@@ -255,7 +255,13 @@ public sealed partial class DownloadsPage : Page
             get
             {
                 if (State == DownloadTaskState.Failed && Snapshot.ErrorCode is { Length: > 0 and <= 48 } code)
-                    return Text.Format("Error_WithCode", code);
+                    return code switch
+                    {
+                        "DOWNLOAD_HTTP_403" => Text.GetString("Downloads_Http403"),
+                        "DOWNLOAD_HTTP_403_INVALID_TOKEN" => Text.GetString("Downloads_Http403InvalidToken"),
+                        "DOWNLOAD_HTTP_403_INSUFFICIENT_SCOPE" => Text.GetString("Downloads_Http403InsufficientScope"),
+                        _ => Text.Format("Error_WithCode", code)
+                    };
                 var localized = Text.GetString("DownloadState_" + State);
                 return string.IsNullOrWhiteSpace(localized) ? State.ToString() : localized;
             }

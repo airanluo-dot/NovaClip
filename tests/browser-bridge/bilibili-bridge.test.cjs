@@ -572,3 +572,38 @@ test("lookalike public routes and alternate origins cannot adopt page globals", 
     assert.equal(h.requests.length, 0, url);
   }
 });
+
+test("bootstrap replay never claims freshness, and changed content retains its first observation on handshake", async () => {
+  const original = playback(101), changed = playback(101, "https://media.example.test/renewed");
+  const h = harness({state: state(), playinfo: original});
+  assert.equal(h.media()[0].payload.liveId, undefined);
+  h.window.__playinfo__ = changed;
+  await h.window.__novaClipProbeMedia();
+  const mark = h.media().at(-1).payload.liveId;
+  assert.ok(mark > 0);
+  await h.window.__novaClipProbeMedia();
+  assert.equal(h.media().at(-1).payload.liveId, mark);
+  h.window.__playinfo__ = original;
+  await h.window.__novaClipProbeMedia();
+  assert.equal(h.media().at(-1).payload.liveId, mark);
+  assert.equal(h.media().at(-1).payload.playUrl.data.dash.video[0].base_url, changed.data.dash.video[0].base_url);
+  assert.deepEqual(h.messages.filter(message => message.type === "playbackObserved").map(message => message.payload.id), [mark]);
+});
+
+test("late bootstrap stays unmarked while CID-proven new hydration and an actual API response have live marks", async () => {
+  const h = harness({state: state(), fetch: async () => playback(101)});
+  await h.window.__novaClipProbeMedia();
+  const fallback = h.media().at(-1).payload.liveId;
+  assert.ok(fallback > 0);
+  assert.ok(h.messages.findIndex(message => message.type === "playbackObserved") <
+    h.messages.findIndex(message => message.type === "hydrateDataFound"));
+  h.window.__playinfo__ = playback(101, "https://media.example.test/late-bootstrap");
+  await h.window.__novaClipProbeMedia();
+  assert.equal(h.media().at(-1).payload.liveId, fallback);
+  h.window.__PLAYURL_HYDRATE_DATA__ = playback(101, "https://media.example.test/hydrated");
+  await h.window.__novaClipProbeMedia();
+  const updated = h.media().at(-1).payload.liveId;
+  assert.ok(updated > fallback);
+  await h.window.__novaClipProbeMedia();
+  assert.equal(h.media().at(-1).payload.liveId, updated);
+});

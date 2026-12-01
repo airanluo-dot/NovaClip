@@ -13,6 +13,7 @@ public sealed class HttpRangeDownloader : IDownloadEngine
     private const string TaskDirectoryName = ".novaclip";
     private const string LegacyTaskDirectoryName = ".bilinative";
     private const string ResumeMetadataSuffix = ".resume.json";
+    private static readonly object FailedTrackStageKey = new();
     private static readonly JsonSerializerOptions ManifestJsonOptions = new()
     {
         WriteIndented = true,
@@ -41,6 +42,9 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         Path.Combine(outputDirectory, TaskDirectoryName, taskId.ToString("N"));
 
     public static string GetResumeMetadataPath(string destinationPath) => destinationPath + ResumeMetadataSuffix;
+
+    internal static DownloadTaskState GetFailureStage(Exception error, DownloadTaskState fallback) =>
+        error.Data[FailedTrackStageKey] is DownloadTaskState stage ? stage : fallback;
 
     public async Task DownloadAsync(DownloadRequest request, IProgress<DownloadProgress> progress, CancellationToken cancellationToken)
     {
@@ -86,8 +90,12 @@ public sealed class HttpRangeDownloader : IDownloadEngine
             {
                 await DownloadTrackAsync(item.Track, item.Path, request.RetryPolicy, trackProgress, request.RequestHeaders, stop.Token).ConfigureAwait(false);
             }
-            catch
+            catch (Exception error)
             {
+                // Keep the stage with the exception that WhenAll propagates.
+                // Progress from the sibling may arrive after this track fails.
+                if ((error is not OperationCanceledException || !stop.IsCancellationRequested) && !error.Data.IsReadOnly)
+                    error.Data[FailedTrackStageKey] = type;
                 await stop.CancelAsync().ConfigureAwait(false);
                 throw;
             }
@@ -272,7 +280,7 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         var metadata = existingLength > 0 ? TryReadResumeMetadata(metadataPath) : null;
 
         if (metadata is { HasValidator: true } && metadata.CandidateIndex == candidateIndex &&
-            string.Equals(metadata.Url, url.ToString(), StringComparison.Ordinal) &&
+            string.Equals(metadata.Url, url.AbsoluteUri, StringComparison.Ordinal) &&
             (track.Size is not > 0 || existingLength < track.Size) &&
             (metadata.TotalLength is null || existingLength < metadata.TotalLength))
         {
@@ -307,7 +315,7 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         using var response = await _deadline.RunAsync(token => _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token), cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw new HttpRequestException($"HTTP {(int)response.StatusCode} while downloading media.", null, response.StatusCode);
+            throw DownloadFailureClassifier.FromHttpResponse(response);
         }
 
         if (response.Content.Headers.ContentEncoding.Any(value => !value.Equals("identity", StringComparison.OrdinalIgnoreCase)))
@@ -355,7 +363,7 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         }
 
         var nextMetadata = new ResumeMetadata(
-            url.ToString(),
+            url.AbsoluteUri,
             candidateIndex,
             response.Headers.ETag?.ToString(),
             response.Content.Headers.LastModified?.ToString("R"),

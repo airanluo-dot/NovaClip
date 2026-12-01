@@ -282,6 +282,10 @@ internal static class BrowserMediaAcceptance
             var selectedVideo = browser.GetSelectedVideoTrack(readyMedia);
             report.TransferCandidates = DescribeCandidates(selectedVideo)
                 .Concat(DescribeCandidates(readyMedia.AudioTrack)).ToArray();
+            report.BrowserObservedVideoTracks = readyMedia.Tracks.Where(track => track.Type == TrackType.Video)
+                .SelectMany(DescribeCandidates).Where(candidate => candidate.BrowserStatus is 200 or 206)
+                .Select(candidate => new VideoTrackEvidence(candidate.CodecId, candidate.QualityId))
+                .Distinct().ToArray();
             downloadId = await browser.EnqueueCurrentMediaAsync();
             if (downloadId is null) throw new AcceptanceFailure("MEDIA_UI_ENQUEUE_REJECTED");
             var downloadDeadline = Deadline(clock, TimeSpan.FromMinutes(4));
@@ -589,6 +593,7 @@ internal static class BrowserMediaAcceptance
         public double AppCpuMs { get; set; }
         public long AppPeakWorkingSetBytes { get; set; }
         public TransferCandidate[]? TransferCandidates { get; set; }
+        public VideoTrackEvidence[]? BrowserObservedVideoTracks { get; set; }
         public DownloadEvidence? Download { get; set; }
         public long? OutputBytes { get; set; }
         public string? OutputSha256 { get; set; }
@@ -598,6 +603,7 @@ internal static class BrowserMediaAcceptance
     }
 
     private sealed record TransferCandidate(string TrackType, int? CodecId, int? QualityId, bool Https, bool DefaultPort, int? BrowserStatus, bool? BrowserRequestedRange);
+    private sealed record VideoTrackEvidence(int? CodecId, int? QualityId);
     private sealed record DownloadEvidence(string State, string? FailedDuring, long DownloadedBytes, long? TotalBytes, string? ErrorCode);
     private sealed record ObservedRoute(string Kind, string? VideoId, int Page);
     private sealed record NativeNavigation(ulong Id, ObservedRoute? SourceRoute, ObservedRoute? TargetRoute, bool UserInitiated, bool Redirected, bool Cancelled, string Kind);

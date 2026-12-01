@@ -41,4 +41,7 @@
   <data name="Update_Installing" xml:space="preserve"><value>Preparing to install NovaClip {0}…</value></data>
   <data name="History_Retry.Content" xml:space="preserve"><value>Retry</value></data>
   <data name="History_LoadFailed" xml:space="preserve"><value>Download history could not be loaded.</value></data>
+  <data name="Downloads_Http403" xml:space="preserve"><value>The server denied this download request (HTTP 403).</value></data>
+  <data name="Downloads_Http403InvalidToken" xml:space="preserve"><value>The server rejected the access token (HTTP 403). Reopen the source page and confirm access before adding a new download.</value></data>
+  <data name="Downloads_Http403InsufficientScope" xml:space="preserve"><value>The server reports that the current authorization does not permit this download (HTTP 403).</value></data>
 </root>

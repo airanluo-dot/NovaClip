@@ -21,7 +21,7 @@
                             <Border Width="44" Height="44" CornerRadius="12" Background="{ThemeResource SubtleFillColorSecondaryBrush}" VerticalAlignment="Top"><FontIcon Glyph="&#xE714;" FontSize="20"/></Border>
                             <StackPanel Grid.Column="1" Spacing="6">
                                 <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="15" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Title}"/>
-                                <TextBlock Text="{Binding StateText}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="12"/>
+                                <TextBlock Text="{Binding StateText}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="12" TextWrapping="Wrap"/>
                                 <ProgressBar Value="{Binding ProgressFraction}" Maximum="1" Height="4" MinHeight="4" Margin="0,6,0,0"/>
                             </StackPanel>
                             <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">

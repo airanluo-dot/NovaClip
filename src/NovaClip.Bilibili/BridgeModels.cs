@@ -10,7 +10,8 @@ public enum BilibiliBridgeMessageType
     PlayerQualityChanged,
     HydrateDataFound,
     DetectionCompleted,
-    BridgeError
+    BridgeError,
+    PlaybackObserved
 }
 
 public sealed record BilibiliPageContext(
@@ -43,6 +44,7 @@ public static class BilibiliBridgeMessageParser
             var type = typeProperty.GetString() switch
             {
                 "bridgeReady" => BilibiliBridgeMessageType.BridgeReady,
+                "playbackObserved" => BilibiliBridgeMessageType.PlaybackObserved,
                 "pageContextChanged" => BilibiliBridgeMessageType.PageContextChanged,
                 "playerQualityChanged" => BilibiliBridgeMessageType.PlayerQualityChanged,
                 "hydrateDataFound" => BilibiliBridgeMessageType.HydrateDataFound,

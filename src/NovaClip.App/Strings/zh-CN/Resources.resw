@@ -44,4 +44,7 @@
   <data name="Update_Installing" xml:space="preserve"><value>正在准备安装 NovaClip {0}…</value></data>
   <data name="History_Retry.Content" xml:space="preserve"><value>重试</value></data>
   <data name="History_LoadFailed" xml:space="preserve"><value>无法加载下载历史。</value></data>
+  <data name="Downloads_Http403" xml:space="preserve"><value>服务器拒绝了这次下载请求（HTTP 403）。</value></data>
+  <data name="Downloads_Http403InvalidToken" xml:space="preserve"><value>服务器报告访问令牌无效（HTTP 403）。请重新打开来源页面，确认访问权限后再添加下载。</value></data>
+  <data name="Downloads_Http403InsufficientScope" xml:space="preserve"><value>服务器报告当前授权不足以下载此资源（HTTP 403）。</value></data>
 </root>

@@ -540,7 +540,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
                     {
                         work.Snapshot = work.Snapshot with
                         {
-                            FailedDuring = work.Snapshot.State,
+                            FailedDuring = HttpRangeDownloader.GetFailureStage(exception, work.Snapshot.State),
                             ErrorCode = DownloadFailureClassifier.GetCode(exception),
                             ErrorMessage = null,
                             UpdatedAt = NextUpdate(work.Snapshot)

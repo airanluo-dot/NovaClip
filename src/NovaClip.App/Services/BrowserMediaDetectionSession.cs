@@ -13,6 +13,7 @@ internal sealed class BrowserMediaDetectionSession : IDisposable
     private const int MaximumPageDataReaders = 1;
     private readonly object _gate = new();
     private NavigationScope? _scope;
+    private DateTimeOffset _lastObservedAt;
     private int _networkReaders;
     private int _pageDataReaders;
     private bool _disposed;
@@ -58,7 +59,42 @@ internal sealed class BrowserMediaDetectionSession : IDisposable
             if (isPageData) _pageDataReaders++;
             else _networkReaders++;
             _scope.Readers++;
-            return new ObservationLease(this, _scope, isPageData);
+            return new ObservationLease(this, _scope, isPageData, CaptureObservationTime());
+        }
+    }
+
+    // Stamp the host callback before any asynchronous body or bridge parsing.
+    // Preserve arrival order across clock adjustments and ties.
+    private DateTimeOffset CaptureObservationTime()
+    {
+        lock (_gate)
+        {
+            var now = DateTimeOffset.UtcNow;
+            _lastObservedAt = now > _lastObservedAt ? now : _lastObservedAt.AddTicks(1);
+            return _lastObservedAt;
+        }
+    }
+
+    public void MarkPageObservation(long generation, string documentId, long id)
+    {
+        lock (_gate)
+        {
+            if (_scope?.Generation != generation || documentId.Length is 0 or > 128 || id <= 0) return;
+            var marks = _scope.PageObservations;
+            if (marks.Any(mark => mark.DocumentId == documentId && mark.Id == id)) return;
+            if (marks.Count == 8) marks.Dequeue();
+            marks.Enqueue((documentId, id, CaptureObservationTime()));
+        }
+    }
+
+    public DateTimeOffset? GetPageObservationTime(long generation, string documentId, long id)
+    {
+        lock (_gate)
+        {
+            if (_scope?.Generation != generation) return null;
+            foreach (var mark in _scope.PageObservations)
+                if (mark.DocumentId == documentId && mark.Id == id) return mark.Time;
+            return null;
         }
     }
 
@@ -118,14 +154,16 @@ internal sealed class BrowserMediaDetectionSession : IDisposable
     {
         public long Generation { get; } = generation;
         public CancellationTokenSource Cancellation { get; } = new();
+        public Queue<(string DocumentId, long Id, DateTimeOffset Time)> PageObservations { get; } = new();
         public int Readers { get; set; }
         public bool Retired { get; set; }
         public bool CancellationCompleted { get; set; }
     }
 
-    internal sealed class ObservationLease(BrowserMediaDetectionSession owner, NavigationScope scope, bool isPageData) : IDisposable
+    internal sealed class ObservationLease(BrowserMediaDetectionSession owner, NavigationScope scope, bool isPageData, DateTimeOffset observedAt) : IDisposable
     {
         private BrowserMediaDetectionSession? _owner = owner;
+        public DateTimeOffset ObservedAt { get; } = observedAt;
         public long Generation => scope.Generation;
         public CancellationToken CancellationToken => scope.Cancellation.Token;
         public void Dispose() => Interlocked.Exchange(ref _owner, null)?.Release(scope, isPageData);
