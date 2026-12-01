@@ -69,6 +69,34 @@ public sealed class BrowserPageContextGateTests
         Assert.False(BrowserPageContextGate.RequiresPageRestore(Video, new Uri(VideoUrl + "?from=search")));
     }
 
+    [Theory]
+    [InlineData("https://www.bilibili.com/video/BV1xx411c7mD/", "BV1xx411c7mD", 1)]
+    [InlineData(VideoUrl + "?p=2", "BV17x411w7KC", 2)]
+    public async Task CompletedNavigationAdoptsTheActualSourceWithoutItsPredecessorsMedia(string destination, string expectedBvid, int part)
+    {
+        using var session = new BrowserMediaDetectionSession();
+        var initial = session.BeginNavigation(Video);
+        session.UpdatePageContext(VideoContext());
+        await ObserveVideoAsync(session, initial);
+        Assert.Equal(MediaDetectionState.Ready, session.Detector.Snapshot.State);
+
+        var pending = session.BeginNavigation(Video);
+        var committed = new Uri(destination);
+        Assert.False(BrowserPageContextGate.AcceptsSource(committed, Video));
+
+        Assert.True(session.SynchronizeDocument(committed));
+        var page = Assert.IsType<PageIdentity>(session.Detector.Snapshot.Page);
+        Assert.True(page.NavigationGeneration > pending);
+        Assert.Equal(expectedBvid, page.Bvid);
+        Assert.Equal(part, page.PageNumber);
+        Assert.Null(page.Cid);
+        Assert.Null(session.Detector.Snapshot.Media);
+        Assert.Null(session.TryBeginObservation(pending));
+        Assert.False(BrowserPageContextGate.AcceptsContext(Video, committed, new Uri(page.PageUrl)));
+        Assert.True(BrowserPageContextGate.AcceptsContext(committed, committed, new Uri(page.PageUrl)));
+        Assert.False(session.SynchronizeDocument(committed));
+    }
+
     [Fact]
     public void PendingTargetRejectsAnyMismatchedSourceCommit()
     {

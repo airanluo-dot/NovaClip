@@ -122,6 +122,10 @@ internal static class BrowserMediaAcceptance
             if (!AppServices.Ffmpeg.IsAvailable) throw new AcceptanceFailure("ACCEPTANCE_FFMPEG_UNAVAILABLE", blocked: true);
 
             var initialCid = readyMedia.Cid;
+            // The UI button stops a pending load. Wait for it to become Refresh.
+            var loadDeadline = Deadline(clock, TimeSpan.FromSeconds(25));
+            while (browser.IsNavigationLoading && clock.Elapsed < loadDeadline) await Task.Delay(100);
+            if (browser.IsNavigationLoading) throw new AcceptanceFailure("INITIAL_NAVIGATION_NOT_COMPLETED", blocked: true);
             var generation = browser.AcceptanceSnapshot.Page?.NavigationGeneration ?? 0;
             browser.Reload();
             readyMedia = await WaitForReadyPlaybackAsync(browser, uri, report, clock, "Refresh", TimeSpan.FromSeconds(35), generation);
@@ -262,9 +266,8 @@ internal static class BrowserMediaAcceptance
         Stopwatch clock, string phase, TimeSpan budget, long? afterGeneration = null)
     {
         var deadline = Deadline(clock, budget);
-        double? previousTime = null;
+        (long Generation, double Time)? previousSample = null;
         var playbackObserved = false;
-        MediaDescriptor? readyMedia = null;
         string? previousStateKey = null;
         var probes = 0;
         var matchingVideoSamples = 0;
@@ -277,30 +280,37 @@ internal static class BrowserMediaAcceptance
                 Record(report, clock, phase + "DetectionState", snapshot, browser.IsMediaCardReady);
                 previousStateKey = stateKey;
             }
-            if (browser.IsPageBridgeReady && (afterGeneration is null || snapshot.Page?.NavigationGeneration > afterGeneration))
+            (long Generation, double Time)? currentSample = null;
+            if (snapshot.Page?.NavigationGeneration is long probeGeneration && browser.IsPageBridgeReady &&
+                (afterGeneration is null || probeGeneration > afterGeneration))
             {
                 var playback = JsonSerializer.Deserialize<PlaybackEvidence>(await browser.ExecuteAcceptanceScriptAsync(PlaybackScript), JsonOptions);
                 snapshot = browser.AcceptanceSnapshot;
                 probes++;
-                if (playback is { HasVideo: true } && IsRequestedPage(playback, uri, snapshot.Page))
+                if (browser.IsPageBridgeReady && snapshot.Page?.NavigationGeneration == probeGeneration &&
+                    playback is { HasVideo: true } && IsRequestedPage(playback, uri, snapshot.Page))
                 {
                     matchingVideoSamples++;
                     report.Playback = playback;
-                    if (!playback.Paused && previousTime is double time && playback.CurrentTime > time + 0.2)
-                        playbackObserved = true;
-                    previousTime = playback.CurrentTime;
-                }
-                if (snapshot.State == MediaDetectionState.Ready && snapshot.Media is MediaDescriptor media &&
-                    browser.IsMediaCardReady && MatchesRequestedMedia(snapshot.Page, media, uri))
-                    readyMedia = media;
-                else readyMedia = null;
-                if (playbackObserved && readyMedia is not null)
-                {
-                    report.PlaybackObserved = true;
-                    report.NavigationChecks.Add(new NavigationEvidence(phase, true, true, snapshot.Page?.NavigationGeneration, readyMedia.Cid, readyMedia.Bvid, GetPageNumber(uri)));
-                    return readyMedia;
+                    if (!playback.Paused)
+                    {
+                        currentSample = (probeGeneration, playback.CurrentTime);
+                        var advancing = previousSample is { } previous && previous.Generation == probeGeneration &&
+                            playback.CurrentTime > previous.Time + 0.2;
+                        playbackObserved |= advancing;
+                        if (advancing && snapshot.State == MediaDetectionState.Ready && snapshot.Media is MediaDescriptor media &&
+                            browser.IsMediaCardReady && MatchesRequestedMedia(snapshot.Page, media, uri))
+                        {
+                            report.PlaybackObserved = true;
+                            report.NavigationChecks.Add(new NavigationEvidence(phase, true, true, probeGeneration, media.Cid, media.Bvid, GetPageNumber(uri)));
+                            return media;
+                        }
+                    }
                 }
             }
+            // A missing, paused or mismatched sample breaks continuity. Never
+            // combine a previous document's clock with the current media card.
+            previousSample = currentSample;
             var beforeDelay = clock.Elapsed;
             await Task.Delay(500);
             report.UiProbeDelayOverrunsMs.Add(Math.Max(0, (clock.Elapsed - beforeDelay).TotalMilliseconds - 500));
@@ -321,10 +331,13 @@ internal static class BrowserMediaAcceptance
         // Record only public video identifiers from the expected origin. Unknown
         // routes, query strings and page content stay out of the report.
         var route = lastProbe is { TrustedOrigin: true } ? PublicVideoRoute(lastProbe.Path) : null;
+        Uri.TryCreate(browser.CurrentDocumentSource, UriKind.Absolute, out var nativeSource);
         report.FailedPlaybackPhase = new(phase, afterGeneration, currentPage?.NavigationGeneration, browser.IsPageBridgeReady,
             probes, matchingVideoSamples, lastProbe is null ? null : IsRequestedPage(lastProbe, uri, currentPage),
             lastProbe?.HasVideo, lastProbe?.DocumentState, lastProbe?.Paused, lastProbe?.ReadyState, lastProbe?.CurrentTime,
-            lastProbe?.ErrorCode, lastProbe?.PlayAttemptError, lastProbe?.TrustedOrigin, route, lastProbe?.PageNumber);
+            lastProbe?.ErrorCode, lastProbe?.PlayAttemptError, lastProbe?.TrustedOrigin, route, lastProbe?.PageNumber,
+            lastProbe?.TrustedOrigin == true ? ClassifyPath(lastProbe.Path) : null,
+            nativeSource?.GetLeftPart(UriPartial.Authority) == "https://www.bilibili.com" ? ClassifyPath(nativeSource.AbsolutePath) : null);
         report.PlaybackObserved |= playbackObserved;
         report.NavigationChecks.Add(new NavigationEvidence(phase, playbackObserved, false, browser.AcceptanceSnapshot.Page?.NavigationGeneration, browser.AcceptanceSnapshot.Page?.Cid,
             browser.AcceptanceSnapshot.Page?.Bvid, GetPageNumber(uri)));
@@ -384,6 +397,16 @@ internal static class BrowserMediaAcceptance
         var match = System.Text.RegularExpressions.Regex.Match(path, @"^/video/(BV[0-9A-Za-z]{10}|av[0-9]{1,19})/?$",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         return match.Success ? match.Groups[1].Value : null;
+    }
+
+    private static string ClassifyPath(string path)
+    {
+        if (path == "/") return "home";
+        var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        // Report known public route names and shapes without user-derived segments.
+        return string.Join("/", segments.Take(5).Select(segment =>
+            segment is "video" or "list" or "medialist" or "festival" or "blackboard" or "bangumi" or "play" or "index.html" or "watchlater" or "cheese"
+                ? segment : PublicVideoRoute("/video/" + segment) is not null ? "video-id" : "other"));
     }
 
     private static bool IsRequestedPage(PlaybackEvidence evidence, Uri requested, PageIdentity? page)
@@ -476,7 +499,7 @@ internal static class BrowserMediaAcceptance
     private sealed record FailedPhaseEvidence(string Phase, long? AfterGeneration, long? Generation, bool BridgeReady,
         int VerificationProbes, int MatchingVideoSamples, bool? OnRequestedPage, bool? HasVideo, string? DocumentState,
         bool? Paused, int? ReadyState, double? CurrentTime, int? MediaErrorCode, string? PlayAttemptError,
-        bool? TrustedOrigin, string? PublicVideoId, int? DocumentPageNumber);
+        bool? TrustedOrigin, string? PublicVideoId, int? DocumentPageNumber, string? DocumentRoute, string? NativeRoute);
     private sealed record PlaybackEvidence(bool TrustedOrigin, string Path, int PageNumber, string DocumentState, bool HasVideo, bool Paused, int ReadyState, double CurrentTime, int? ErrorCode, string? PlayAttemptError);
     private sealed record DiagnosticEvidence(string EventCode, string State, DateTimeOffset Timestamp);
     private sealed record DetectionEvidence(string State, long? Generation, string? Bvid, long? Aid, long? Cid, int? PageNumber, bool CardReady, string? ErrorCode, DiagnosticEvidence[] Diagnostics);

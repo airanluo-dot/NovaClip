@@ -7,11 +7,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$exe = (Resolve-Path $ExecutablePath).Path
+$exe = (Resolve-Path -LiteralPath $ExecutablePath).Path
 $root = Split-Path -Parent $exe
 $resultPath = Join-Path $root "media-acceptance\result.json"
 if (Get-Process NovaClip -ErrorAction SilentlyContinue) { throw "REAL_MEDIA_ACCEPTANCE_REQUIRES_APP_CLOSED" }
-if (Test-Path $resultPath) { Remove-Item $resultPath -Force }
+if (Test-Path -LiteralPath $resultPath) { Remove-Item -LiteralPath $resultPath -Force }
 $startInfo = [Diagnostics.ProcessStartInfo]::new($exe)
 $startInfo.UseShellExecute = $false
 $startInfo.WorkingDirectory = $root
@@ -28,12 +28,12 @@ try {
     do {
         Start-Sleep -Milliseconds 500
         $process.Refresh()
-    } while (-not (Test-Path $resultPath) -and -not $process.HasExited -and (Get-Date) -lt $deadline)
-    if (-not (Test-Path $resultPath)) {
+    } while (-not (Test-Path -LiteralPath $resultPath) -and -not $process.HasExited -and (Get-Date) -lt $deadline)
+    if (-not (Test-Path -LiteralPath $resultPath)) {
         $reason = if ($process.HasExited) { "APP_EXITED" } else { "DEADLINE_EXCEEDED" }
         throw ("REAL_MEDIA_ACCEPTANCE_RESULT_MISSING:" + $reason)
     }
-    $result = Get-Content $resultPath -Raw | ConvertFrom-Json
+    $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
     if ($result.buildCommit -ne $BuildCommit) { throw "REAL_MEDIA_ACCEPTANCE_BUILD_MISMATCH" }
     if ($result.status -ne "passed") {
         Write-Host ("Real embedded-browser acceptance: " + $result.status + "; " + $result.resultCode)
@@ -42,8 +42,8 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($MultipartVideoUrl) -and $result.supplementalStatus -ne "passed") { throw "REAL_MEDIA_ACCEPTANCE_SUPPLEMENTAL_MISSING" }
     $probe = Get-Command ffprobe.exe -ErrorAction Stop
     if ($result.downloadDirectoryRelative -notmatch '^downloads[\\/][0-9a-f]{32}$') { throw "REAL_MEDIA_ACCEPTANCE_OUTPUT_DIRECTORY_INVALID" }
-    $outputs = @(Get-ChildItem (Join-Path (Join-Path $root "media-acceptance") $result.downloadDirectoryRelative) -File |
-        Where-Object { $_.Extension -in @(".mp4", ".m4a") -and (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -eq $result.outputSha256 })
+    $outputs = @(Get-ChildItem -LiteralPath (Join-Path (Join-Path $root "media-acceptance") $result.downloadDirectoryRelative) -File |
+        Where-Object { $_.Extension -in @(".mp4", ".m4a") -and (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -eq $result.outputSha256 })
     if ($outputs.Count -ne 1) { throw "REAL_MEDIA_ACCEPTANCE_OUTPUT_HASH_MISMATCH" }
     $probeJson = & $probe.Source -v error -show_entries stream=codec_type,codec_name -show_entries format=duration,size -of json $outputs[0].FullName
     if ($LASTEXITCODE -ne 0) { throw "REAL_MEDIA_ACCEPTANCE_FFPROBE_FAILED" }
@@ -59,7 +59,8 @@ try {
     $shutdownFailed = $false
     if (-not $process.HasExited) {
         $null = $process.CloseMainWindow()
-        if (-not $process.WaitForExit(10000)) {
+        # Allow the window its normal 45-second shutdown budget.
+        if (-not $process.WaitForExit(50000)) {
             $shutdownFailed = $true
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
         }

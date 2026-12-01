@@ -38,6 +38,16 @@ internal sealed class BrowserMediaDetectionSession : IDisposable
         return generation;
     }
 
+    public bool SynchronizeDocument(Uri source)
+    {
+        Uri.TryCreate(Detector.Snapshot.Page?.PageUrl, UriKind.Absolute, out var current);
+        if (!BrowserPageContextGate.RequiresPageRestore(source, current)) return false;
+        // A redirect or same-document URL change can be filtered while the original
+        // navigation target is pending. Start fresh with the committed URL's identity.
+        UpdatePageContext(new PageIdentity(source.AbsoluteUri, null, null, null, null, 0));
+        return true;
+    }
+
     public ObservationLease? TryBeginObservation(long generation, bool isPageData = false)
     {
         lock (_gate)

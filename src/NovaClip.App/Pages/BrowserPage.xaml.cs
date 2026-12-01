@@ -229,34 +229,24 @@ public sealed partial class BrowserPage : Page, IDisposable
         if (_closed || args.NavigationId != _activeNavigationId) return;
         _navigationTargetUri = null;
         SetLoading(false);
-        if (args.IsSuccess)
-        {
-            PersistLastPage(sender.Source);
-            _ = ProbePageMediaAsync(sender);
-        }
-        else
-        {
-            RestoreCurrentPageAfterNavigationFailure(sender);
-            if (args.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
-                ShowError("BROWSER_NAVIGATION_FAILED", args.WebErrorStatus.ToString());
-        }
+        if (args.IsSuccess) PersistLastPage(sender.Source);
+        SynchronizeCurrentDocument(sender);
+        if (!args.IsSuccess && args.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+            ShowError("BROWSER_NAVIGATION_FAILED", args.WebErrorStatus.ToString());
     }
 
-    private void RestoreCurrentPageAfterNavigationFailure(CoreWebView2 sender)
+    private void SynchronizeCurrentDocument(CoreWebView2 sender)
     {
         if (!Uri.TryCreate(sender.Source, UriKind.Absolute, out var source) ||
             _policy.Evaluate(source, BrowserNavigationKind.Script) != BrowserNavigationDecision.NavigateInCurrentView) return;
 
-        Uri.TryCreate(_detector.Snapshot.Page?.PageUrl, UriKind.Absolute, out var authoritativePage);
-        if (BrowserPageContextGate.RequiresPageRestore(source, authoritativePage))
+        if (_mediaSession.SynchronizeDocument(source))
         {
-            // A canceled or failed request can leave the outgoing document alive.
-            // Restore the actual Source, rather than keep rejecting it as the target.
-            _mediaSession.UpdatePageContext(new PageIdentity(source.ToString(), null, null, null, null, 0));
+            _bridgeDocumentId = null;
             ScheduleDetectionSettlement();
         }
-        // NavigationStarting cleared the nonce even for a canceled same-page reload.
-        // Re-handshake with the surviving document and replay its bounded evidence.
+        // The matching navigation completed. Re-handshake with its committed
+        // document (or the surviving one after a canceled navigation).
         _ = ProbePageMediaAsync(sender);
     }
 
@@ -867,6 +857,8 @@ public sealed partial class BrowserPage : Page, IDisposable
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
     }
 
+    internal bool IsNavigationLoading => _isLoading;
+    internal string? CurrentDocumentSource => BrowserWebView.CoreWebView2?.Source;
     internal MediaDetectionSnapshot AcceptanceSnapshot => _detector.Snapshot;
     internal bool IsPageBridgeReady => _bridgeDocumentId is not null;
     internal bool IsMediaCardReady => AddDownloadButton.IsEnabled && MediaDetails.Visibility == Visibility.Visible &&
