@@ -615,10 +615,7 @@ public sealed partial class BrowserPage : Page, IDisposable
         if (snapshot.State != MediaDetectionState.Ready || snapshot.Media is not MediaDescriptor media ||
             !ReferenceEquals(_displayedMedia, media)) return null;
 
-        var videoTracks = media.Tracks.Where(track => track.Type == TrackType.Video).ToList();
-        var video = videoTracks.Count == 0
-            ? null
-            : videoTracks[Math.Clamp(QualityCombo.SelectedIndex, 0, videoTracks.Count - 1)];
+        var video = GetSelectedVideoTrack(media);
         var audio = media.Tracks.FirstOrDefault(track => track.Type == TrackType.Audio);
         if (video is null && audio is null && media.LegacySegments.Count == 0) return null;
 
@@ -977,15 +974,10 @@ public sealed partial class BrowserPage : Page, IDisposable
     internal bool IsPageBridgeReady => _bridgeDocumentId is not null;
     internal bool IsMediaCardReady => AddDownloadButton.IsEnabled && MediaDetails.Visibility == Visibility.Visible &&
         ReferenceEquals(_displayedMedia, _detector.Snapshot.Media);
-    internal MediaTrack? SelectLowestAcceptanceQuality()
+    internal MediaTrack? GetSelectedVideoTrack(MediaDescriptor media)
     {
-        if (_detector.Snapshot.Media is not MediaDescriptor media) return null;
         var tracks = media.Tracks.Where(track => track.Type == TrackType.Video).ToList();
-        if (tracks.Count == 0) return null;
-        var lowest = tracks.OrderBy(track => track.QualityId ?? 0)
-            .ThenBy(track => track.Size ?? long.MaxValue).First();
-        QualityCombo.SelectedIndex = tracks.IndexOf(lowest);
-        return lowest;
+        return tracks.Count == 0 ? null : tracks[Math.Clamp(QualityCombo.SelectedIndex, 0, tracks.Count - 1)];
     }
     internal Task<string> ExecuteAcceptanceScriptAsync(string script) =>
         BrowserWebView.CoreWebView2 is { } core ? core.ExecuteScriptAsync(script).AsTask() : Task.FromResult("null");

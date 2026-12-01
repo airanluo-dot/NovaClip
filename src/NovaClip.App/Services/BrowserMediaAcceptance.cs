@@ -151,7 +151,7 @@ internal static class BrowserMediaAcceptance
                 if (!Uri.TryCreate(candidate.Url, UriKind.Absolute, out var uri)) continue;
                 var hash = HashAddress(uri);
                 var seen = mediaResponses.LastOrDefault(response => response.AddressHash == hash);
-                yield return new(track!.Type.ToString(), uri.Scheme == "https", uri.IsDefaultPort,
+                yield return new(track!.Type.ToString(), track.CodecId, track.QualityId, uri.Scheme == "https", uri.IsDefaultPort,
                     seen.Status == 0 ? null : seen.Status, seen.Status == 0 ? null : seen.RangeRequested);
             }
         }
@@ -279,7 +279,7 @@ internal static class BrowserMediaAcceptance
             // FFprobe expectations must describe the actual card being enqueued,
             // including after an optional second-video/part switch.
             report.Media = SafeMedia(readyMedia);
-            var selectedVideo = browser.SelectLowestAcceptanceQuality();
+            var selectedVideo = browser.GetSelectedVideoTrack(readyMedia);
             report.TransferCandidates = DescribeCandidates(selectedVideo)
                 .Concat(DescribeCandidates(readyMedia.AudioTrack)).ToArray();
             downloadId = await browser.EnqueueCurrentMediaAsync();
@@ -597,7 +597,7 @@ internal static class BrowserMediaAcceptance
         public string? JsonField { get; set; }
     }
 
-    private sealed record TransferCandidate(string TrackType, bool Https, bool DefaultPort, int? BrowserStatus, bool? BrowserRequestedRange);
+    private sealed record TransferCandidate(string TrackType, int? CodecId, int? QualityId, bool Https, bool DefaultPort, int? BrowserStatus, bool? BrowserRequestedRange);
     private sealed record DownloadEvidence(string State, string? FailedDuring, long DownloadedBytes, long? TotalBytes, string? ErrorCode);
     private sealed record ObservedRoute(string Kind, string? VideoId, int Page);
     private sealed record NativeNavigation(ulong Id, ObservedRoute? SourceRoute, ObservedRoute? TargetRoute, bool UserInitiated, bool Redirected, bool Cancelled, string Kind);
