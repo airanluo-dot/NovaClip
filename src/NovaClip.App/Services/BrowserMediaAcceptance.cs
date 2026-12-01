@@ -16,15 +16,22 @@ internal static class BrowserMediaAcceptance
     private static readonly TimeSpan AcceptanceBudget = TimeSpan.FromSeconds(330);
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true, WriteIndented = true };
     private static readonly JsonSerializerOptions MultipartJsonOptions = new(JsonOptions) { NumberHandling = JsonNumberHandling.AllowReadingFromString };
-    private const string PlaybackScript = """
-        (() => {
+    private const string PlaybackProbe = """
+        (allowPlay => {
           const video = document.querySelector('video');
-          if (video && !window.__novaClipAcceptancePlayAttempted) {
-            window.__novaClipAcceptancePlayAttempted = true;
+          const probe = window.__novaClipAcceptancePlayback ??= { elements: new WeakMap(), attempts: 0 };
+          let element = video ? probe.elements.get(video) : null;
+          if (allowPlay && video && video.paused && probe.attempts < 6 &&
+              (!element || (element.attempts < 2 && element.error === 'AbortError' && video.readyState >= 2))) {
+            element ??= { attempts: 0, error: null };
+            probe.elements.set(video, element);
+            element.attempts++;
+            probe.attempts++;
+            element.error = null;
             video.muted = true;
             video.play().catch(error => {
               const names = ['NotAllowedError', 'NotSupportedError', 'AbortError'];
-              window.__novaClipAcceptancePlayError = names.includes(error && error.name) ? error.name : 'OtherError';
+              element.error = names.includes(error && error.name) ? error.name : 'OtherError';
             });
           }
           return {
@@ -36,10 +43,12 @@ internal static class BrowserMediaAcceptance
             readyState: video ? video.readyState : 0,
             currentTime: video && Number.isFinite(video.currentTime) ? video.currentTime : 0,
             errorCode: video && video.error ? video.error.code : null,
-            playAttemptError: window.__novaClipAcceptancePlayError || null
+            playAttemptError: element?.error ?? null
           };
-        })()
+        })
         """;
+    private const string PlaybackScript = PlaybackProbe + "(true)";
+    private const string InspectPlaybackScript = PlaybackProbe + "(false)";
     private const string MultipartEvidenceScript = """
         (() => {
           const initial = window.__INITIAL_STATE__ || {};
@@ -256,6 +265,8 @@ internal static class BrowserMediaAcceptance
         var playbackObserved = false;
         MediaDescriptor? readyMedia = null;
         string? previousStateKey = null;
+        var probes = 0;
+        var matchingVideoSamples = 0;
         while (clock.Elapsed < deadline)
         {
             var snapshot = browser.AcceptanceSnapshot;
@@ -269,8 +280,10 @@ internal static class BrowserMediaAcceptance
             {
                 var playback = JsonSerializer.Deserialize<PlaybackEvidence>(await browser.ExecuteAcceptanceScriptAsync(PlaybackScript), JsonOptions);
                 snapshot = browser.AcceptanceSnapshot;
-                if (playback is not null && IsRequestedPlayback(playback, uri, snapshot.Page))
+                probes++;
+                if (playback is { HasVideo: true } && IsRequestedPage(playback, uri, snapshot.Page))
                 {
+                    matchingVideoSamples++;
                     report.Playback = playback;
                     if (!playback.Paused && previousTime is double time && playback.CurrentTime > time + 0.2)
                         playbackObserved = true;
@@ -291,6 +304,24 @@ internal static class BrowserMediaAcceptance
             await Task.Delay(500);
             report.UiProbeDelayOverrunsMs.Add(Math.Max(0, (clock.Elapsed - beforeDelay).TotalMilliseconds - 500));
         }
+        // A handshake failure also prevents the normal probe. Take one passive
+        // sample for the failed phase without starting playback or changing its result.
+        PlaybackEvidence? lastProbe = null;
+        try
+        {
+            var raw = await browser.ExecuteAcceptanceScriptAsync(InspectPlaybackScript).WaitAsync(TimeSpan.FromSeconds(1));
+            lastProbe = JsonSerializer.Deserialize<PlaybackEvidence>(raw, JsonOptions);
+        }
+        catch (Exception exception)
+        {
+            StartupDiagnostics.Debug("MediaAcceptance.FinalProbe:" + exception.GetType().Name);
+        }
+        var currentPage = browser.AcceptanceSnapshot.Page;
+        // Keep the route comparison result, never an unrelated path or query.
+        report.FailedPlaybackPhase = new(phase, afterGeneration, currentPage?.NavigationGeneration, browser.IsPageBridgeReady,
+            probes, matchingVideoSamples, lastProbe is null ? null : IsRequestedPage(lastProbe, uri, currentPage),
+            lastProbe?.HasVideo, lastProbe?.DocumentState, lastProbe?.Paused, lastProbe?.ReadyState, lastProbe?.CurrentTime,
+            lastProbe?.ErrorCode, lastProbe?.PlayAttemptError);
         report.PlaybackObserved |= playbackObserved;
         report.NavigationChecks.Add(new NavigationEvidence(phase, playbackObserved, false, browser.AcceptanceSnapshot.Page?.NavigationGeneration, browser.AcceptanceSnapshot.Page?.Cid,
             browser.AcceptanceSnapshot.Page?.Bvid, GetPageNumber(uri)));
@@ -345,9 +376,9 @@ internal static class BrowserMediaAcceptance
         return 1;
     }
 
-    private static bool IsRequestedPlayback(PlaybackEvidence evidence, Uri requested, PageIdentity? page)
+    private static bool IsRequestedPage(PlaybackEvidence evidence, Uri requested, PageIdentity? page)
     {
-        if (evidence.PageNumber != GetPageNumber(requested) || !evidence.HasVideo) return false;
+        if (evidence.PageNumber != GetPageNumber(requested)) return false;
         var actual = new UriBuilder(requested) { Path = evidence.Path, Query = "p=" + evidence.PageNumber }.Uri;
         if (BilibiliMediaIdentity.IsSamePage(actual, requested)) return true;
         var id = requested.AbsolutePath.TrimEnd('/').Split('/')[^1];
@@ -411,6 +442,7 @@ internal static class BrowserMediaAcceptance
         public string? ResultCode { get; set; }
         public bool PlaybackObserved { get; set; }
         public PlaybackEvidence? Playback { get; set; }
+        public FailedPhaseEvidence? FailedPlaybackPhase { get; set; }
         public DetectionEvidence? FinalDetection { get; set; }
         public MediaEvidence? Media { get; set; }
         public MediaEvidence? InitialMedia { get; set; }
@@ -431,6 +463,9 @@ internal static class BrowserMediaAcceptance
         public string? JsonField { get; set; }
     }
 
+    private sealed record FailedPhaseEvidence(string Phase, long? AfterGeneration, long? Generation, bool BridgeReady,
+        int VerificationProbes, int MatchingVideoSamples, bool? OnRequestedPage, bool? HasVideo, string? DocumentState,
+        bool? Paused, int? ReadyState, double? CurrentTime, int? MediaErrorCode, string? PlayAttemptError);
     private sealed record PlaybackEvidence(string Path, int PageNumber, string DocumentState, bool HasVideo, bool Paused, int ReadyState, double CurrentTime, int? ErrorCode, string? PlayAttemptError);
     private sealed record DiagnosticEvidence(string EventCode, string State, DateTimeOffset Timestamp);
     private sealed record DetectionEvidence(string State, long? Generation, string? Bvid, long? Aid, long? Cid, int? PageNumber, bool CardReady, string? ErrorCode, DiagnosticEvidence[] Diagnostics);
