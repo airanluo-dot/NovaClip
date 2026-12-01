@@ -2,10 +2,12 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Web.WebView2.Core;
 using NovaClip.App.Pages;
 using NovaClip.Contracts;
 using NovaClip.Core;
 using static NovaClip.App.BrowserAcceptanceVideoRoute;
+using static NovaClip.App.BrowserPublicVideoRoute;
 
 namespace NovaClip.App;
 
@@ -52,22 +54,70 @@ internal static class BrowserMediaAcceptance
     private const string InspectPlaybackScript = PlaybackProbe + "(false)";
     private const string MultipartEvidenceScript = """
         (() => {
-          const initial = window.__INITIAL_STATE__ || {};
-          const next = window.__NEXT_DATA__ && window.__NEXT_DATA__.props && window.__NEXT_DATA__.props.pageProps || {};
-          const data = initial.videoData || initial.videoInfo || next.videoData || {};
-          const pages = Array.isArray(data.pages) ? data.pages.slice(0, 1000) : [];
-          const page1 = pages.find(page => Number(page.page) === 1);
-          const page2 = pages.find(page => Number(page.page) === 2);
+          if (location.origin !== "https://www.bilibili.com") return null;
+          const route = location.pathname.match(/^\/(?:(?:s|en|en-US|zh-CN|zh-TW)\/)?video\/([Bb][Vv][0-9A-Za-z]{10}|[Aa][Vv][0-9]{1,19})\/?$/);
+          if (!route || Number(new URL(location.href).searchParams.get("p") || 1) !== 1) return null;
+          const id = route[1], isBv = /^bv/i.test(id);
           const integerText = value => {
-            const number = Number(value);
-            return Number.isSafeInteger(number) && number > 0 ? number.toFixed(0) : null;
+            if (typeof value !== "number" && typeof value !== "string") return null;
+            const n = Number(value);
+            return Number.isSafeInteger(n) && n > 0 ? String(n) : null;
           };
-          return {
-            bvid: typeof data.bvid === 'string' ? data.bvid : null,
-            aid: integerText(data.aid),
-            page1Cid: page1 ? integerText(page1.cid) : null,
-            page2Cid: page2 ? integerText(page2.cid) : null
+          const readVideo = data => {
+            if (!data || typeof data.bvid !== "string" || !/^bv[0-9a-z]{10}$/i.test(data.bvid)) return null;
+            const aid = integerText(data.aid ?? data.avid);
+            if (!aid || (isBv ? data.bvid.slice(2) !== id.slice(2) : aid !== integerText(id.slice(2)))) return null;
+            const pages = Array.isArray(data.pages) ? data.pages.slice(0, 1000) : [];
+            const cid = p => integerText(pages.find(item => item && Number(item.page) === p)?.cid);
+            const page1Cid = cid(1), page2Cid = cid(2);
+            return page1Cid && page2Cid && page1Cid !== page2Cid ? { bvid: data.bvid, aid, page1Cid, page2Cid } : null;
           };
+          const inspect = root => {
+            const queue = [root], seen = new WeakSet();
+            for (let index = 0; index < queue.length; index++) {
+              const node = queue[index];
+              if (!node || typeof node !== "object" || seen.has(node)) continue;
+              seen.add(node);
+              for (const key of ["videoData", "videoInfo", "arc"]) {
+                const evidence = readVideo(node[key]);
+                if (evidence) return evidence;
+              }
+              for (const key of Object.keys(node).slice(0, 32)) {
+                if (queue.length < 128 && node[key] && typeof node[key] === "object") queue.push(node[key]);
+              }
+            }
+            return null;
+          };
+          const live = inspect(window.__INITIAL_STATE__) || inspect(window.__NEXT_DATA__);
+          if (live) return live;
+          // Read page-authored JSON directly. Never use bridge messages, execute scripts or copy URLs.
+          const scriptData = (script, raw) => {
+            if (script.id === "__NEXT_DATA__") return JSON.parse(raw);
+            const assignment = /(?:^|\s)window\.__INITIAL_STATE__\s*=\s*(?=\{)/.exec(raw);
+            if (!assignment) return null;
+            const start = assignment.index + assignment[0].length;
+            let depth = 0, quoted = false;
+            for (let i = start; i < raw.length; i++) {
+              const ch = raw[i];
+              if (quoted && ch === "\\") i++;
+              else if (ch === '"') quoted = !quoted;
+              else if (!quoted && ch === "{") depth++;
+              else if (!quoted && ch === "}" && --depth === 0) return JSON.parse(raw.slice(start, i + 1));
+            }
+            return null;
+          };
+          let remaining = 1_500_000;
+          for (let i = 0; i < Math.min(document.scripts.length, 24); i++) {
+            const script = document.scripts[i];
+            const raw = script.textContent || "";
+            if (!raw || raw.length > remaining) continue;
+            remaining -= raw.length;
+            try {
+              const evidence = inspect(scriptData(script, raw));
+              if (evidence) return evidence;
+            } catch (_) { /* A delayed JSON script may be incomplete. */ }
+          }
+          return null;
         })()
         """;
 
@@ -85,6 +135,13 @@ internal static class BrowserMediaAcceptance
         var startingCpu = process.TotalProcessorTime;
         var originalSettings = AppServices.Settings.Capture();
         Guid? downloadId = null;
+        CoreWebView2? tracedView = null;
+        void OnNavigation(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
+        {
+            if (report.NativeNavigations.Count == 24) report.NativeNavigations.RemoveAt(0);
+            report.NativeNavigations.Add(new(args.NavigationId, SafeRoute(sender.Source), SafeRoute(args.Uri),
+                args.IsUserInitiated, args.IsRedirected, args.Cancel));
+        }
         try
         {
             var uri = ValidateVideoUri(input);
@@ -113,6 +170,8 @@ internal static class BrowserMediaAcceptance
                 await Task.Delay(250);
             if (!browser.IsPageBridgeReady) throw new AcceptanceFailure("WEBVIEW_BRIDGE_NOT_READY", blocked: true);
 
+            tracedView = browser.AcceptanceWebView;
+            if (tracedView is not null) tracedView.NavigationStarting += OnNavigation;
             browser.NavigateAddress(uri.ToString());
             Record(report, clock, "AddressBarNavigation", browser.AcceptanceSnapshot);
             var readyMedia = await WaitForReadyPlaybackAsync(browser, uri, report, clock, "Initial", TimeSpan.FromSeconds(75));
@@ -122,10 +181,6 @@ internal static class BrowserMediaAcceptance
             if (!AppServices.Ffmpeg.IsAvailable) throw new AcceptanceFailure("ACCEPTANCE_FFMPEG_UNAVAILABLE", blocked: true);
 
             var initialCid = readyMedia.Cid;
-            // The UI button stops a pending load. Wait for it to become Refresh.
-            var loadDeadline = Deadline(clock, TimeSpan.FromSeconds(25));
-            while (browser.IsNavigationLoading && clock.Elapsed < loadDeadline) await Task.Delay(100);
-            if (browser.IsNavigationLoading) throw new AcceptanceFailure("INITIAL_NAVIGATION_NOT_COMPLETED", blocked: true);
             var generation = browser.AcceptanceSnapshot.Page?.NavigationGeneration ?? 0;
             browser.Reload();
             readyMedia = await WaitForReadyPlaybackAsync(browser, uri, report, clock, "Refresh", TimeSpan.FromSeconds(35), generation);
@@ -158,8 +213,16 @@ internal static class BrowserMediaAcceptance
                     throw new AcceptanceFailure("SUPPLEMENTAL_REQUIRES_DIFFERENT_VIDEO", blocked: true);
 
                 Record(report, clock, "MultipartEvidenceRequested", browser.AcceptanceSnapshot, browser.IsMediaCardReady);
-                var evidence = JsonSerializer.Deserialize<MultipartEvidence>(await browser.ExecuteAcceptanceScriptAsync(MultipartEvidenceScript), MultipartJsonOptions);
-                if (!MatchesRequestedMedia(browser.AcceptanceSnapshot.Page, secondVideo, firstPart) ||
+                var evidenceGeneration = browser.AcceptanceSnapshot.Page?.NavigationGeneration;
+                MultipartEvidence? evidence = null;
+                for (var attempt = 0; attempt < 4 && evidence is null; attempt++)
+                {
+                    if (attempt > 0) await Task.Delay(500);
+                    if (browser.AcceptanceSnapshot.Page?.NavigationGeneration != evidenceGeneration) break;
+                    evidence = JsonSerializer.Deserialize<MultipartEvidence>(await browser.ExecuteAcceptanceScriptAsync(MultipartEvidenceScript), MultipartJsonOptions);
+                }
+                if (browser.AcceptanceSnapshot.Page?.NavigationGeneration != evidenceGeneration ||
+                    !MatchesRequestedMedia(browser.AcceptanceSnapshot.Page, secondVideo, firstPart) ||
                     evidence is null || !SameBvid(evidence.Bvid, secondVideo.Bvid) ||
                     evidence.Aid is null or <= 0 || evidence.Aid != secondVideo.Aid || evidence.Page1Cid != secondVideo.Cid ||
                     evidence.Page2Cid is null or <= 0 || evidence.Page2Cid == evidence.Page1Cid || evidence.Page2Cid == initialCid)
@@ -236,6 +299,7 @@ internal static class BrowserMediaAcceptance
         }
         finally
         {
+            if (tracedView is not null) tracedView.NavigationStarting -= OnNavigation;
             report.FinalDetection = SafeSnapshot(browser.AcceptanceSnapshot, browser.IsMediaCardReady);
             if (downloadId is Guid id)
             {
@@ -298,7 +362,8 @@ internal static class BrowserMediaAcceptance
                         var advancing = previousSample is { } previous && previous.Generation == probeGeneration &&
                             playback.CurrentTime > previous.Time + 0.2;
                         playbackObserved |= advancing;
-                        if (advancing && snapshot.State == MediaDetectionState.Ready && snapshot.Media is MediaDescriptor media &&
+                        if (advancing && !browser.IsNavigationLoading && playback.DocumentState == "complete" &&
+                            snapshot.State == MediaDetectionState.Ready && snapshot.Media is MediaDescriptor media &&
                             browser.IsMediaCardReady && MatchesRequestedMedia(snapshot.Page, media, uri))
                         {
                             report.PlaybackObserved = true;
@@ -383,6 +448,9 @@ internal static class BrowserMediaAcceptance
         return new UriBuilder(uri) { Query = "p=" + GetPageNumber(uri), Fragment = string.Empty }.Uri;
     }
 
+    private static string? SafeRoute(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && IsTrustedVideoOrigin(uri) ? ClassifyPath(uri.AbsolutePath) : null;
+
     private static string ClassifyPath(string path)
     {
         if (path == "/") return "home";
@@ -441,6 +509,7 @@ internal static class BrowserMediaAcceptance
         public string SupplementalStatus { get; set; } = "not_requested";
         public string? SupplementalPagePath { get; set; }
         public MultipartEvidence? Multipart { get; set; }
+        public List<NativeNavigation> NativeNavigations { get; } = [];
         public List<AcceptanceEvent> Events { get; } = [];
         public List<NavigationEvidence> NavigationChecks { get; } = [];
         public List<double> UiProbeDelayOverrunsMs { get; } = [];
@@ -454,6 +523,8 @@ internal static class BrowserMediaAcceptance
         public string? CleanupCode { get; set; }
         public string? JsonField { get; set; }
     }
+
+    private sealed record NativeNavigation(ulong Id, string? SourceRoute, string? TargetRoute, bool UserInitiated, bool Redirected, bool Cancelled);
 
     private sealed record FailedPhaseEvidence(string Phase, long? AfterGeneration, long? Generation, bool BridgeReady,
         int VerificationProbes, int MatchingVideoSamples, bool? OnRequestedPage, bool? HasVideo, string? DocumentState,

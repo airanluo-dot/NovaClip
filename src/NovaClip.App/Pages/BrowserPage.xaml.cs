@@ -37,6 +37,7 @@ public sealed partial class BrowserPage : Page, IDisposable
     private bool _isLoading;
     private ulong _activeNavigationId;
     private Uri? _navigationTargetUri;
+    private BrowserNavigationIntent? _explicitNavigation;
 
     public static BrowserPage? Current { get; private set; }
     public static BrowserPage? Instance { get; private set; }
@@ -72,18 +73,23 @@ public sealed partial class BrowserPage : Page, IDisposable
 
     public void Reload()
     {
+        _explicitNavigation = null;
         if (_isLoading) BrowserWebView.CoreWebView2?.Stop();
         else BrowserWebView.CoreWebView2?.Reload();
     }
 
     public void GoBack()
     {
-        if (BrowserWebView.CoreWebView2?.CanGoBack == true) BrowserWebView.CoreWebView2.GoBack();
+        if (BrowserWebView.CoreWebView2?.CanGoBack != true) return;
+        _explicitNavigation = null;
+        BrowserWebView.CoreWebView2.GoBack();
     }
 
     public void GoForward()
     {
-        if (BrowserWebView.CoreWebView2?.CanGoForward == true) BrowserWebView.CoreWebView2.GoForward();
+        if (BrowserWebView.CoreWebView2?.CanGoForward != true) return;
+        _explicitNavigation = null;
+        BrowserWebView.CoreWebView2.GoForward();
     }
 
     private async void BrowserPage_Loaded(object sender, RoutedEventArgs e)
@@ -184,7 +190,13 @@ public sealed partial class BrowserPage : Page, IDisposable
         var decision = _policy.Evaluate(uri, BrowserNavigationKind.NewWindow);
         if (decision == BrowserNavigationDecision.NavigateInCurrentView)
         {
-            sender.Navigate(uri.ToString());
+            if (_explicitNavigation is { } intent &&
+                intent.SuppressOutgoing(args.OriginalSourceFrameInfo?.Source, uri, args.IsUserInitiated))
+            {
+                RetryInterruptedNavigation(sender, intent);
+                return;
+            }
+            Navigate(uri);
         }
         else if (decision is BrowserNavigationDecision.OpenInSystemBrowser or BrowserNavigationDecision.AskUser)
         {
@@ -214,6 +226,18 @@ public sealed partial class BrowserPage : Page, IDisposable
             return;
         }
 
+        if (_explicitNavigation is { } intent && !intent.OwnsStart(args.NavigationId, uri))
+        {
+            if (intent.SuppressOutgoing(sender.Source, uri, args.IsUserInitiated))
+            {
+                args.Cancel = true;
+                StartupDiagnostics.Info("Browser.OutgoingVideoNavigationSuppressed");
+                RetryInterruptedNavigation(sender, intent);
+                return;
+            }
+            _explicitNavigation = null;
+        }
+
         _activeNavigationId = args.NavigationId;
         _navigationTargetUri = uri;
         _bridgeDocumentId = null;
@@ -226,13 +250,33 @@ public sealed partial class BrowserPage : Page, IDisposable
 
     private void Core_NavigationCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
     {
-        if (_closed || args.NavigationId != _activeNavigationId) return;
+        if (_closed || args.NavigationId != _activeNavigationId ||
+            (_explicitNavigation is { } pending && pending.NavigationId != args.NavigationId)) return;
         _navigationTargetUri = null;
+        if (_explicitNavigation is { } intent)
+        {
+            if (!args.IsSuccess && args.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled &&
+                intent.ObserveInterruption(args.NavigationId, sender.Source))
+                RetryInterruptedNavigation(sender, intent);
+            else
+                _explicitNavigation = null;
+        }
         SetLoading(false);
         if (args.IsSuccess) PersistLastPage(sender.Source);
         SynchronizeCurrentDocument(sender);
         if (!args.IsSuccess && args.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
             ShowError("BROWSER_NAVIGATION_FAILED", args.WebErrorStatus.ToString());
+    }
+
+    private void RetryInterruptedNavigation(CoreWebView2 core, BrowserNavigationIntent intent)
+    {
+        if (!intent.TakeRetry()) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_closed || !ReferenceEquals(_explicitNavigation, intent)) return;
+            StartupDiagnostics.Info("Browser.InterruptedNavigationRetried");
+            NavigateCore(core, intent);
+        });
     }
 
     private void SynchronizeCurrentDocument(CoreWebView2 sender)
@@ -280,6 +324,7 @@ public sealed partial class BrowserPage : Page, IDisposable
         if (!Uri.TryCreate(sender.Source, UriKind.Absolute, out var uri) ||
             !BrowserNavigationPolicy.IsBilibiliHost(uri.Host)) return;
         if (!BrowserPageContextGate.AcceptsSource(uri, _navigationTargetUri)) return;
+        if (_navigationTargetUri is not null) _explicitNavigation = null;
         if (args.IsNewDocument) _navigationTargetUri = null;
         var previousGeneration = _detector.Snapshot.Page?.NavigationGeneration;
         var generation = _mediaSession.UpdatePageContext(new PageIdentity(sender.Source, null, null, null, null, 0));
@@ -596,8 +641,23 @@ public sealed partial class BrowserPage : Page, IDisposable
             return;
         }
 
-        BrowserWebView.CoreWebView2.Navigate(uri.ToString());
+        var core = BrowserWebView.CoreWebView2;
+        NavigateCore(core, new BrowserNavigationIntent(core.Source, uri));
     }
+    private void NavigateCore(CoreWebView2 core, BrowserNavigationIntent intent)
+    {
+        _explicitNavigation = intent;
+        _navigationTargetUri = intent.Target;
+        try { core.Navigate(intent.Target.AbsoluteUri); }
+        catch (Exception exception) when (exception is InvalidOperationException or ArgumentException or System.Runtime.InteropServices.COMException)
+        {
+            _explicitNavigation = null;
+            _navigationTargetUri = null;
+            StartupDiagnostics.Warning("Could not start the browser navigation.", exception);
+            ShowError("BROWSER_NAVIGATION_FAILED", null);
+        }
+    }
+
     private void BackButton_Click(object sender, RoutedEventArgs e) => GoBack();
     private void ForwardButton_Click(object sender, RoutedEventArgs e) => GoForward();
     private void RefreshButton_Click(object sender, RoutedEventArgs e) => Reload();
@@ -694,7 +754,7 @@ public sealed partial class BrowserPage : Page, IDisposable
         {
             if (BrowserWebView.CoreWebView2 is { } core)
             {
-                core.Navigate(_home.HomeUri.ToString());
+                Navigate(_home.HomeUri);
             }
             else
             {
@@ -859,6 +919,7 @@ public sealed partial class BrowserPage : Page, IDisposable
 
     internal bool IsNavigationLoading => _isLoading;
     internal string? CurrentDocumentSource => BrowserWebView.CoreWebView2?.Source;
+    internal CoreWebView2? AcceptanceWebView => BrowserWebView.CoreWebView2;
     internal MediaDetectionSnapshot AcceptanceSnapshot => _detector.Snapshot;
     internal bool IsPageBridgeReady => _bridgeDocumentId is not null;
     internal bool IsMediaCardReady => AddDownloadButton.IsEnabled && MediaDetails.Visibility == Visibility.Visible &&

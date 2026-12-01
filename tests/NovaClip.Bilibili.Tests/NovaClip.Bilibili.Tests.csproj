@@ -6,6 +6,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/NovaClip.App/Services/BrowserMediaDetectionSession.cs" Link="BrowserMediaDetectionSession.cs" />
+    <Compile Include="../../src/NovaClip.App/Services/BrowserNavigationIntent.cs" Link="BrowserNavigationIntent.cs" />
+    <Compile Include="../../src/NovaClip.App/Services/BrowserPublicVideoRoute.cs" Link="BrowserPublicVideoRoute.cs" />
     <Compile Include="../../src/NovaClip.App/Services/BrowserAcceptanceVideoRoute.cs" Link="BrowserAcceptanceVideoRoute.cs" />
     <Compile Include="../../src/NovaClip.App/Services/BrowserTrackSelection.cs" Link="BrowserTrackSelection.cs" />
     <Compile Include="../../src/NovaClip.App/Services/BrowserPageContextGate.cs" Link="BrowserPageContextGate.cs" />
