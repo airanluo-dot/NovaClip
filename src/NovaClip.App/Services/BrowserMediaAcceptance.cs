@@ -35,6 +35,7 @@ internal static class BrowserMediaAcceptance
             });
           }
           return {
+            trustedOrigin: location.origin === "https://www.bilibili.com",
             path: location.pathname,
             pageNumber: Number(new URL(location.href).searchParams.get('p') || 1),
             documentState: document.readyState,
@@ -317,11 +318,13 @@ internal static class BrowserMediaAcceptance
             StartupDiagnostics.Debug("MediaAcceptance.FinalProbe:" + exception.GetType().Name);
         }
         var currentPage = browser.AcceptanceSnapshot.Page;
-        // Keep the route comparison result, never an unrelated path or query.
+        // Record only public video identifiers from the expected origin. Unknown
+        // routes, query strings and page content stay out of the report.
+        var route = lastProbe is { TrustedOrigin: true } ? PublicVideoRoute(lastProbe.Path) : null;
         report.FailedPlaybackPhase = new(phase, afterGeneration, currentPage?.NavigationGeneration, browser.IsPageBridgeReady,
             probes, matchingVideoSamples, lastProbe is null ? null : IsRequestedPage(lastProbe, uri, currentPage),
             lastProbe?.HasVideo, lastProbe?.DocumentState, lastProbe?.Paused, lastProbe?.ReadyState, lastProbe?.CurrentTime,
-            lastProbe?.ErrorCode, lastProbe?.PlayAttemptError);
+            lastProbe?.ErrorCode, lastProbe?.PlayAttemptError, lastProbe?.TrustedOrigin, route, lastProbe?.PageNumber);
         report.PlaybackObserved |= playbackObserved;
         report.NavigationChecks.Add(new NavigationEvidence(phase, playbackObserved, false, browser.AcceptanceSnapshot.Page?.NavigationGeneration, browser.AcceptanceSnapshot.Page?.Cid,
             browser.AcceptanceSnapshot.Page?.Bvid, GetPageNumber(uri)));
@@ -340,7 +343,7 @@ internal static class BrowserMediaAcceptance
                 snapshot.State != MediaDetectionState.Ready && !browser.IsMediaCardReady)
             {
                 var playback = JsonSerializer.Deserialize<PlaybackEvidence>(await browser.ExecuteAcceptanceScriptAsync(PlaybackScript), JsonOptions);
-                if (playback?.Path == "/")
+                if (playback is { TrustedOrigin: true, Path: "/" })
                 {
                     Record(report, clock, phase + "ClearedMedia", snapshot);
                     report.NavigationChecks.Add(new NavigationEvidence(phase, false, true, snapshot.Page.NavigationGeneration, snapshot.Page.Cid));
@@ -376,9 +379,16 @@ internal static class BrowserMediaAcceptance
         return 1;
     }
 
+    private static string? PublicVideoRoute(string path)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(path, @"^/video/(BV[0-9A-Za-z]{10}|av[0-9]{1,19})/?$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        return match.Success ? match.Groups[1].Value : null;
+    }
+
     private static bool IsRequestedPage(PlaybackEvidence evidence, Uri requested, PageIdentity? page)
     {
-        if (evidence.PageNumber != GetPageNumber(requested)) return false;
+        if (!evidence.TrustedOrigin || evidence.PageNumber != GetPageNumber(requested)) return false;
         var actual = new UriBuilder(requested) { Path = evidence.Path, Query = "p=" + evidence.PageNumber }.Uri;
         if (BilibiliMediaIdentity.IsSamePage(actual, requested)) return true;
         var id = requested.AbsolutePath.TrimEnd('/').Split('/')[^1];
@@ -465,8 +475,9 @@ internal static class BrowserMediaAcceptance
 
     private sealed record FailedPhaseEvidence(string Phase, long? AfterGeneration, long? Generation, bool BridgeReady,
         int VerificationProbes, int MatchingVideoSamples, bool? OnRequestedPage, bool? HasVideo, string? DocumentState,
-        bool? Paused, int? ReadyState, double? CurrentTime, int? MediaErrorCode, string? PlayAttemptError);
-    private sealed record PlaybackEvidence(string Path, int PageNumber, string DocumentState, bool HasVideo, bool Paused, int ReadyState, double CurrentTime, int? ErrorCode, string? PlayAttemptError);
+        bool? Paused, int? ReadyState, double? CurrentTime, int? MediaErrorCode, string? PlayAttemptError,
+        bool? TrustedOrigin, string? PublicVideoId, int? DocumentPageNumber);
+    private sealed record PlaybackEvidence(bool TrustedOrigin, string Path, int PageNumber, string DocumentState, bool HasVideo, bool Paused, int ReadyState, double CurrentTime, int? ErrorCode, string? PlayAttemptError);
     private sealed record DiagnosticEvidence(string EventCode, string State, DateTimeOffset Timestamp);
     private sealed record DetectionEvidence(string State, long? Generation, string? Bvid, long? Aid, long? Cid, int? PageNumber, bool CardReady, string? ErrorCode, DiagnosticEvidence[] Diagnostics);
     private sealed record MediaEvidence(string? Bvid, long? Aid, long? Cid, string Source, int VideoTracks, int AudioTracks, int LegacySegments, int?[] Qualities);

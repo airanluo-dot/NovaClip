@@ -27,7 +27,7 @@ function harness(options = {}) {
     if (!listeners.has(name)) listeners.set(name, []);
     listeners.get(name).push(callback);
   };
-  const document = { readyState: "complete", title: "Example_哔哩哔哩_bilibili", scripts: options.scripts || [], addEventListener };
+  const document = { readyState: options.readyState || "complete", title: "Example_哔哩哔哩_bilibili", scripts: options.scripts || [], addEventListener };
   const window = {
     chrome: { webview: { postMessage: (message) => messages.push(JSON.parse(JSON.stringify(message))) } },
     __INITIAL_STATE__: options.state,
@@ -454,4 +454,74 @@ test("a same-route history change does not disable later playback event probes",
 test("string DRM markers on a wrapper survive selecting its nested playback data", () => {
   const h = harness({ state: state(), hydrate: { is_drm: "true", videoInfo: playback(101).data } });
   assert.equal(h.media()[0].payload.playUrl.data.is_drm, true);
+});
+
+test("an early host probe does not hide a JSON script added at DOM readiness", async () => {
+  const h = harness({ readyState: "loading", playinfo: playback(101) });
+  await h.window.__novaClipProbeMedia();
+  assert.equal(h.context().cid, null);
+  h.document.scripts.push({ id: "__NEXT_DATA__", textContent: JSON.stringify(state()) });
+  h.document.readyState = "interactive";
+  h.event("DOMContentLoaded");
+  assert.equal(h.context().cid, 101);
+  assert.equal(h.media().at(-1)?.payload.cid, 101);
+  assert.equal(h.requests.length, 0);
+});
+
+test("scheduled probes pick up JSON text later written into the same script", async () => {
+  const script = { textContent: "" };
+  const h = harness({ scripts: [script], playinfo: playback(101) });
+  assert.equal(h.context().cid, null);
+  await h.flush(0);
+  script.textContent = "window.__INITIAL_STATE__ = " + JSON.stringify(state()) + ";";
+  await h.flush(250);
+  assert.equal(h.context().cid, 101);
+  assert.equal(h.media().at(-1)?.payload.cid, 101);
+  assert.equal(h.requests.length, 0);
+});
+
+test("host probes and same-route history events cannot exhaust or multiply scheduled script scans", async () => {
+  let reads = 0;
+  const script = { get textContent() { reads++; return "/* no metadata here */"; } };
+  const h = harness({ scripts: [script] });
+  for (let i = 0; i < 50; i++) await h.window.__novaClipProbeMedia();
+  assert.equal(reads, 1);
+  for (let i = 0; i < 5; i++) {
+    h.history.replaceState({}, "", "?tracking=" + i);
+    await h.flush();
+  }
+  assert.ok(reads >= 2 && reads <= 4);
+});
+
+test("a delayed bootstrap script cannot bind after switching away and returning to the original route", async () => {
+  const script = { id: "__NEXT_DATA__", textContent: "" };
+  const h = harness({ scripts: [script], playinfo: playback(101) });
+  h.history.pushState({}, "", "/video/BV1NEXT");
+  h.history.pushState({}, "", "/video/BV1CURRENT");
+  script.textContent = JSON.stringify(state());
+  await h.flush();
+  assert.equal(h.context().cid, null);
+  assert.equal(h.media().length, 0);
+  assert.equal(h.requests.length, 0);
+});
+
+test("successfully parsed bootstrap metadata can still identify an explicit part in the same video", async () => {
+  const parts = state("BV1CURRENT", [{ page: 1, cid: 101 }, { page: 2, cid: 102 }]);
+  const h = harness({ scripts: [{ id: "__NEXT_DATA__", textContent: JSON.stringify(parts) }], playinfo: playback(101) });
+  h.history.pushState({}, "", "?p=2");
+  h.window.__playinfo__ = playback(102);
+  await h.flush(0);
+  assert.equal(h.context().cid, 102);
+  assert.equal(h.media().at(-1).payload.cid, 102);
+});
+
+test("cached script metadata is retired when a different video owns the page", async () => {
+  const script = { id: "__NEXT_DATA__", textContent: JSON.stringify(state()) };
+  const h = harness({ scripts: [script], playinfo: playback(101) });
+  assert.equal(h.context().cid, 101);
+  h.history.pushState({}, "", "/video/BV1NEXT");
+  h.history.pushState({}, "", "/video/BV1CURRENT");
+  await h.flush();
+  assert.equal(h.context().cid, null);
+  assert.equal(h.media().length, 1);
 });

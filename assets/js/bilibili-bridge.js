@@ -56,7 +56,9 @@
   let terminalError = "";
   let eventProbeScheduled = false;
   let videoEventBudget = 4;
+  const documentRoute = route();
   let embeddedPageData;
+  let remainingScriptScans = 4;
   const playbackOrigins = new WeakMap();
   const identityKey = (context) => [context.kind, canonicalBvid(context.bvid), context.aid || "", context.cid || "", context.episodeId || "", context.page].join(":");
   const complete = (context) => context && context.cid && (context.bvid || context.aid || context.episodeId);
@@ -64,7 +66,14 @@
   function syncRoute() {
     const current = route();
     if (current.key === routeKey) return current;
-    if (routeKey !== null) initialRoute = false;
+    if (routeKey !== null || current.key !== documentRoute.key) {
+      initialRoute = false;
+      // An already parsed page list may identify another part of the same
+      // video. Once another video or page owns the document, retire its scripts.
+      const sameVideo = documentRoute.kind === "video" && current.kind === "video" &&
+        (documentRoute.bvid ? sameBvid(documentRoute.bvid, current.bvid) : documentRoute.aid === current.aid);
+      if (!sameVideo) embeddedPageData = null;
+    }
     routeKey = current.key;
     routeRevision++;
     observedCid = null;
@@ -81,12 +90,15 @@
     return current;
   }
 
-  // Only JSON script sources are inspected, once per document and within a byte budget.
+  // Script elements can be appended or filled after an early host handshake.
+  // Only scheduled bootstrap passes reopen a miss, with a fixed per-document limit.
   // Live globals take precedence so stale server state cannot overwrite SPA state.
   function pageData() {
     if (object(window.__INITIAL_STATE__)) return window.__INITIAL_STATE__;
     if (object(window.__NEXT_DATA__)) return window.__NEXT_DATA__;
     if (embeddedPageData !== undefined) return embeddedPageData;
+    if (!initialRoute || document.readyState === "loading" || remainingScriptScans === 0) return null;
+    remainingScriptScans--;
     embeddedPageData = null;
     let remaining = maxJsonLength;
     const scripts = document.scripts || [];
@@ -395,6 +407,7 @@
     eventProbeScheduled = false;
     timers = [0, 250, 1200, 3500].map((delay, index) => window.setTimeout(() => {
       if (revision !== routeRevision) return;
+      if (index > 0 && initialRoute && !observedCid && remainingScriptScans > 0) embeddedPageData = undefined;
       if (index === 3) void probeMedia(true);
       else readCurrent();
     }, delay));
