@@ -1,12 +1,11 @@
 using System.Diagnostics;
-using NovaClip.Bilibili;
 using static NovaClip.App.BrowserPublicVideoRoute;
 
 namespace NovaClip.App;
 
 // WebView can deliver the cancellation of the host navigation on either side of
 // the outgoing document's competing NavigationStarting notification.
-internal sealed class BrowserNavigationIntent(string? source, Uri target)
+internal sealed class BrowserNavigationIntent(string? source, Uri target, Uri? previousTarget = null)
 {
     private readonly Uri? _outgoing = Uri.TryCreate(source, UriKind.Absolute, out var uri) ? uri : null;
     private long? _cancelledAt;
@@ -15,19 +14,20 @@ internal sealed class BrowserNavigationIntent(string? source, Uri target)
 
     public Uri Target { get; } = target;
     public ulong? NavigationId { get; private set; }
+    public ulong? ActiveId => _cancelledAt is null ? NavigationId : null;
 
     public bool OwnsStart(ulong id, Uri destination)
     {
         if (NavigationId == id) return true;
-        if (NavigationId.HasValue || !BilibiliMediaIdentity.IsSamePage(Target, destination)) return false;
+        if (NavigationId.HasValue || !Target.AbsoluteUri.Equals(destination.AbsoluteUri, StringComparison.Ordinal)) return false;
         NavigationId = id;
         return true;
     }
 
     public bool SuppressOutgoing(string? initiator, Uri destination, bool userInitiated)
     {
-        if (userInitiated || _outgoing is null || !Uri.TryCreate(initiator, UriKind.Absolute, out var origin) ||
-            !SameVideoPart(_outgoing, origin) || !SameVideoPart(_outgoing, destination) ||
+        if (userInitiated || !Uri.TryCreate(initiator, UriKind.Absolute, out var origin) ||
+            !IsDepartingVideo(origin) || !SameVideoPart(origin, destination) ||
             SameVideoPart(Target, destination)) return false;
         // A cancellation without a competing start restores the original page.
         // Only associate an immediately following callback with that cancellation.
@@ -38,8 +38,8 @@ internal sealed class BrowserNavigationIntent(string? source, Uri target)
 
     public bool ObserveInterruption(ulong id, string? survivingSource)
     {
-        if (NavigationId != id || _retried || _outgoing is null ||
-            !Uri.TryCreate(survivingSource, UriKind.Absolute, out var current) || !SameVideoPart(_outgoing, current))
+        if (NavigationId != id || _retried ||
+            !Uri.TryCreate(survivingSource, UriKind.Absolute, out var current) || !IsDepartingVideo(current))
             return false;
         _cancelledAt = Stopwatch.GetTimestamp();
         return true;
@@ -55,6 +55,12 @@ internal sealed class BrowserNavigationIntent(string? source, Uri target)
         return true;
     }
 
+    public void NoteSupersededStart() => _suppressed = true;
+
+    private bool IsDepartingVideo(Uri uri) =>
+        (_outgoing is not null && SameVideoPart(_outgoing, uri)) ||
+        (previousTarget is not null && SameVideoPart(previousTarget, uri));
+
     private static bool SameVideoPart(Uri left, Uri right)
     {
         if (!IsTrustedVideoOrigin(left) || !IsTrustedVideoOrigin(right) ||
@@ -64,5 +70,95 @@ internal sealed class BrowserNavigationIntent(string? source, Uri target)
         return first is not null && second is not null &&
             (SameBvid(first, second) ||
              (first.StartsWith("av", StringComparison.OrdinalIgnoreCase) && first.Equals(second, StringComparison.OrdinalIgnoreCase)));
+    }
+}
+
+// Issue only the latest address queued on this dispatcher turn. Before sending
+// a second address, correlate the previous host call with its native start ID.
+internal sealed class BrowserAddressNavigation
+{
+    private BrowserNavigationIntent? _pending;
+    private BrowserNavigationIntent? _unacknowledged;
+    private BrowserNavigationIntent? _timedOut;
+    private readonly HashSet<ulong> _supersededIds = [];
+
+    public BrowserNavigationIntent? Current { get; private set; }
+    public BrowserNavigationIntent? WaitingFor => _pending is null ? null : _unacknowledged;
+    public bool HasPending => _pending is not null;
+
+    public BrowserNavigationIntent Request(string? source, Uri target)
+    {
+        if (Current?.ActiveId is ulong oldId) _supersededIds.Add(oldId);
+        return Current = _pending = new BrowserNavigationIntent(source, target, Current?.Target);
+    }
+
+    public BrowserNavigationIntent? TakeForDispatch()
+    {
+        if (_unacknowledged is not null) return null;
+        var latest = _pending;
+        _pending = null;
+        return _unacknowledged = latest;
+    }
+
+    public bool RejectSupersededStart(ulong id, Uri destination, bool redirected = false)
+    {
+        if (_supersededIds.Contains(id)) return true;
+        if (redirected || Current?.NavigationId == id) return false;
+        if (_unacknowledged?.OwnsStart(id, destination) == true)
+        {
+            var issued = _unacknowledged;
+            _unacknowledged = null;
+            if (ReferenceEquals(issued, Current)) return false;
+            _supersededIds.Add(id);
+            return true;
+        }
+        if (_timedOut?.OwnsStart(id, destination) == true)
+        {
+            _timedOut = null;
+            _supersededIds.Add(id);
+            return true;
+        }
+        return false;
+    }
+
+    public bool AcknowledgeSameDocument(Uri source)
+    {
+        if (_unacknowledged is not { } issued || !source.AbsoluteUri.Equals(issued.Target.AbsoluteUri, StringComparison.Ordinal))
+            return false;
+        _unacknowledged = null;
+        if (ReferenceEquals(Current, issued)) FinishCurrent();
+        return true;
+    }
+
+    public bool IsSupersededCompletion(ulong id) => _supersededIds.Remove(id);
+
+    public void ScheduleRetry(BrowserNavigationIntent intent)
+    {
+        if (ReferenceEquals(Current, intent)) _pending = intent;
+    }
+
+    public bool CanCommit(ulong id) => Current is null || Current.NavigationId == id;
+
+    public bool ReleaseUnacknowledged(BrowserNavigationIntent expected)
+    {
+        if (!ReferenceEquals(WaitingFor, expected)) return false;
+        _timedOut = _unacknowledged;
+        _unacknowledged = null;
+        return true;
+    }
+
+    public void YieldToPageNavigation()
+    {
+        if (Current?.ActiveId is ulong oldId) _supersededIds.Add(oldId);
+        if (_unacknowledged is not null) _timedOut = _unacknowledged;
+        Current = _pending = _unacknowledged = null;
+    }
+
+    public void FinishCurrent() => Current = _pending = _unacknowledged = _timedOut = null;
+
+    public void Reset()
+    {
+        FinishCurrent();
+        _supersededIds.Clear();
     }
 }

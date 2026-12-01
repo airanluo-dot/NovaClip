@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Web.WebView2.Core;
 using NovaClip.App.Pages;
+using NovaClip.Bilibili;
 using NovaClip.Contracts;
 using NovaClip.Core;
 using static NovaClip.App.BrowserAcceptanceVideoRoute;
@@ -237,8 +238,10 @@ internal static class BrowserMediaAcceptance
                     throw new AcceptanceFailure("SUPPLEMENTAL_PART_MEDIA_IDENTITY_MISMATCH");
 
                 generation = browser.AcceptanceSnapshot.Page?.NavigationGeneration ?? 0;
-                browser.NavigateAddress(uri.ToString());
-                browser.NavigateAddress(secondPart.ToString());
+                // Submit each subsequent address once WebView has started the previous
+                // navigation, while it can still have in-flight document callbacks.
+                await StartRapidNavigationAsync(browser, uri);
+                await StartRapidNavigationAsync(browser, secondPart);
                 browser.NavigateAddress(uri.ToString());
                 readyMedia = await WaitForReadyPlaybackAsync(browser, uri, report, clock, "RapidReturnPrimary", TimeSpan.FromSeconds(35), generation);
                 if (readyMedia.Cid != initialCid) throw new AcceptanceFailure("RAPID_RETURN_MEDIA_IDENTITY_MISMATCH");
@@ -324,6 +327,28 @@ internal static class BrowserMediaAcceptance
             File.Move(temporaryPath, resultPath, overwrite: true);
             StartupDiagnostics.Info($"MediaAcceptance.Completed:{report.Status}:{report.ResultCode}");
         }
+    }
+
+    private static async Task StartRapidNavigationAsync(BrowserPage browser, Uri target)
+    {
+        var core = browser.AcceptanceWebView ?? throw new AcceptanceFailure("WEBVIEW_BRIDGE_NOT_READY", blocked: true);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnStarting(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
+        {
+            if (!args.Cancel && Uri.TryCreate(args.Uri, UriKind.Absolute, out var actual) &&
+                BilibiliMediaIdentity.IsSamePage(actual, target)) started.TrySetResult();
+        }
+        core.NavigationStarting += OnStarting;
+        try
+        {
+            browser.NavigateAddress(target.AbsoluteUri);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        catch (TimeoutException)
+        {
+            throw new AcceptanceFailure("RAPID_NAVIGATION_DID_NOT_START");
+        }
+        finally { core.NavigationStarting -= OnStarting; }
     }
 
     private static async Task<MediaDescriptor> WaitForReadyPlaybackAsync(BrowserPage browser, Uri uri, AcceptanceReport report,
@@ -448,8 +473,9 @@ internal static class BrowserMediaAcceptance
         return new UriBuilder(uri) { Query = "p=" + GetPageNumber(uri), Fragment = string.Empty }.Uri;
     }
 
-    private static string? SafeRoute(string url) =>
-        Uri.TryCreate(url, UriKind.Absolute, out var uri) && IsTrustedVideoOrigin(uri) ? ClassifyPath(uri.AbsolutePath) : null;
+    private static ObservedRoute? SafeRoute(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && IsTrustedVideoOrigin(uri)
+            ? new(ClassifyPath(uri.AbsolutePath), PublicVideoRoute(uri.AbsolutePath), GetPageNumber(uri)) : null;
 
     private static string ClassifyPath(string path)
     {
@@ -524,7 +550,8 @@ internal static class BrowserMediaAcceptance
         public string? JsonField { get; set; }
     }
 
-    private sealed record NativeNavigation(ulong Id, string? SourceRoute, string? TargetRoute, bool UserInitiated, bool Redirected, bool Cancelled);
+    private sealed record ObservedRoute(string Kind, string? VideoId, int Page);
+    private sealed record NativeNavigation(ulong Id, ObservedRoute? SourceRoute, ObservedRoute? TargetRoute, bool UserInitiated, bool Redirected, bool Cancelled);
 
     private sealed record FailedPhaseEvidence(string Phase, long? AfterGeneration, long? Generation, bool BridgeReady,
         int VerificationProbes, int MatchingVideoSamples, bool? OnRequestedPage, bool? HasVideo, string? DocumentState,

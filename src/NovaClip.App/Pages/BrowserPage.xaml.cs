@@ -37,7 +37,9 @@ public sealed partial class BrowserPage : Page, IDisposable
     private bool _isLoading;
     private ulong _activeNavigationId;
     private Uri? _navigationTargetUri;
-    private BrowserNavigationIntent? _explicitNavigation;
+    private readonly BrowserAddressNavigation _addresses = new();
+    private bool _addressDispatchQueued;
+    private BrowserNavigationIntent? _awaitingAddressStart;
 
     public static BrowserPage? Current { get; private set; }
     public static BrowserPage? Instance { get; private set; }
@@ -73,7 +75,7 @@ public sealed partial class BrowserPage : Page, IDisposable
 
     public void Reload()
     {
-        _explicitNavigation = null;
+        _addresses.Reset();
         if (_isLoading) BrowserWebView.CoreWebView2?.Stop();
         else BrowserWebView.CoreWebView2?.Reload();
     }
@@ -81,14 +83,14 @@ public sealed partial class BrowserPage : Page, IDisposable
     public void GoBack()
     {
         if (BrowserWebView.CoreWebView2?.CanGoBack != true) return;
-        _explicitNavigation = null;
+        _addresses.Reset();
         BrowserWebView.CoreWebView2.GoBack();
     }
 
     public void GoForward()
     {
         if (BrowserWebView.CoreWebView2?.CanGoForward != true) return;
-        _explicitNavigation = null;
+        _addresses.Reset();
         BrowserWebView.CoreWebView2.GoForward();
     }
 
@@ -190,7 +192,7 @@ public sealed partial class BrowserPage : Page, IDisposable
         var decision = _policy.Evaluate(uri, BrowserNavigationKind.NewWindow);
         if (decision == BrowserNavigationDecision.NavigateInCurrentView)
         {
-            if (_explicitNavigation is { } intent &&
+            if (_addresses.Current is { } intent &&
                 intent.SuppressOutgoing(args.OriginalSourceFrameInfo?.Source, uri, args.IsUserInitiated))
             {
                 RetryInterruptedNavigation(sender, intent);
@@ -226,7 +228,18 @@ public sealed partial class BrowserPage : Page, IDisposable
             return;
         }
 
-        if (_explicitNavigation is { } intent && !intent.OwnsStart(args.NavigationId, uri))
+        if (_addresses.RejectSupersededStart(args.NavigationId, uri, args.IsRedirected))
+        {
+            args.Cancel = true;
+            if (_addresses.Current is { } latest)
+            {
+                latest.NoteSupersededStart();
+                RetryInterruptedNavigation(sender, latest);
+            }
+            ScheduleAddressDispatch(sender);
+            return;
+        }
+        if (_addresses.Current is { } intent && intent.NavigationId != args.NavigationId)
         {
             if (intent.SuppressOutgoing(sender.Source, uri, args.IsUserInitiated))
             {
@@ -235,7 +248,7 @@ public sealed partial class BrowserPage : Page, IDisposable
                 RetryInterruptedNavigation(sender, intent);
                 return;
             }
-            _explicitNavigation = null;
+            _addresses.YieldToPageNavigation();
         }
 
         _activeNavigationId = args.NavigationId;
@@ -250,16 +263,16 @@ public sealed partial class BrowserPage : Page, IDisposable
 
     private void Core_NavigationCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
     {
-        if (_closed || args.NavigationId != _activeNavigationId ||
-            (_explicitNavigation is { } pending && pending.NavigationId != args.NavigationId)) return;
+        if (_closed || _addresses.IsSupersededCompletion(args.NavigationId) || args.NavigationId != _activeNavigationId ||
+            (_addresses.Current is { } pending && pending.NavigationId != args.NavigationId)) return;
         _navigationTargetUri = null;
-        if (_explicitNavigation is { } intent)
+        if (_addresses.Current is { } intent)
         {
             if (!args.IsSuccess && args.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled &&
                 intent.ObserveInterruption(args.NavigationId, sender.Source))
                 RetryInterruptedNavigation(sender, intent);
             else
-                _explicitNavigation = null;
+                _addresses.FinishCurrent();
         }
         SetLoading(false);
         if (args.IsSuccess) PersistLastPage(sender.Source);
@@ -273,9 +286,10 @@ public sealed partial class BrowserPage : Page, IDisposable
         if (!intent.TakeRetry()) return;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (_closed || !ReferenceEquals(_explicitNavigation, intent)) return;
+            if (_closed || !ReferenceEquals(_addresses.Current, intent)) return;
             StartupDiagnostics.Info("Browser.InterruptedNavigationRetried");
-            NavigateCore(core, intent);
+            _addresses.ScheduleRetry(intent);
+            ScheduleAddressDispatch(core);
         });
     }
 
@@ -323,8 +337,10 @@ public sealed partial class BrowserPage : Page, IDisposable
         if (AddressBox.Text != sender.Source) AddressBox.Text = sender.Source;
         if (!Uri.TryCreate(sender.Source, UriKind.Absolute, out var uri) ||
             !BrowserNavigationPolicy.IsBilibiliHost(uri.Host)) return;
+        if (!args.IsNewDocument && _addresses.AcknowledgeSameDocument(uri)) ScheduleAddressDispatch(sender);
         if (!BrowserPageContextGate.AcceptsSource(uri, _navigationTargetUri)) return;
-        if (_navigationTargetUri is not null) _explicitNavigation = null;
+        if (!_addresses.CanCommit(_activeNavigationId)) return;
+        if (_navigationTargetUri is not null) _addresses.FinishCurrent();
         if (args.IsNewDocument) _navigationTargetUri = null;
         var previousGeneration = _detector.Snapshot.Page?.NavigationGeneration;
         var generation = _mediaSession.UpdatePageContext(new PageIdentity(sender.Source, null, null, null, null, 0));
@@ -642,16 +658,40 @@ public sealed partial class BrowserPage : Page, IDisposable
         }
 
         var core = BrowserWebView.CoreWebView2;
-        NavigateCore(core, new BrowserNavigationIntent(core.Source, uri));
+        _addresses.Request(core.Source, uri);
+        _navigationTargetUri = uri;
+        ScheduleAddressDispatch(core);
     }
+    private void ScheduleAddressDispatch(CoreWebView2 core)
+    {
+        if (_closed || _addressDispatchQueued || !_addresses.HasPending) return;
+        _addressDispatchQueued = true;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            _addressDispatchQueued = false;
+            if (_closed) return;
+            if (_addresses.TakeForDispatch() is { } intent) NavigateCore(core, intent);
+            else if (_addresses.WaitingFor is { } waiting && !ReferenceEquals(_awaitingAddressStart, waiting))
+                _ = WaitForAddressStartAsync(core, waiting);
+        });
+    }
+
+    private async Task WaitForAddressStartAsync(CoreWebView2 core, BrowserNavigationIntent waiting)
+    {
+        _awaitingAddressStart = waiting;
+        // A fragment/no-op request can finish without a NavigationStarting event.
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        if (ReferenceEquals(_awaitingAddressStart, waiting)) _awaitingAddressStart = null;
+        if (!_closed && _addresses.ReleaseUnacknowledged(waiting)) ScheduleAddressDispatch(core);
+    }
+
     private void NavigateCore(CoreWebView2 core, BrowserNavigationIntent intent)
     {
-        _explicitNavigation = intent;
         _navigationTargetUri = intent.Target;
         try { core.Navigate(intent.Target.AbsoluteUri); }
         catch (Exception exception) when (exception is InvalidOperationException or ArgumentException or System.Runtime.InteropServices.COMException)
         {
-            _explicitNavigation = null;
+            _addresses.FinishCurrent();
             _navigationTargetUri = null;
             StartupDiagnostics.Warning("Could not start the browser navigation.", exception);
             ShowError("BROWSER_NAVIGATION_FAILED", null);
