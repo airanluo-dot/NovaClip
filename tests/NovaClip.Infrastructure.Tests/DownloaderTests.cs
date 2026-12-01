@@ -161,6 +161,72 @@ public sealed class DownloaderTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompleteByteRangeReplacesTheEntireTrack(bool resuming)
+    {
+        const string url = "https://cdn.example/video.m4s";
+        var root = CreateRoot();
+        try
+        {
+            var path = Path.Combine(root, "video.part");
+            if (resuming)
+            {
+                await File.WriteAllBytesAsync(path, [1, 2]);
+                await WriteResumeMetadataAsync(path, url, "\"old\"", 4);
+            }
+
+            var calls = 0;
+            using var client = new HttpClient(new ResponseHandler(request =>
+            {
+                calls++;
+                Assert.Equal(resuming, request.Headers.Range is not null);
+                var response = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new StreamContent(new UnknownLengthStream([5, 6, 7, 8]))
+                };
+                response.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, 3, 4);
+                return response;
+            }));
+            var downloader = new HttpRangeDownloader(client);
+            var track = new MediaTrack { Type = TrackType.Video, TrackId = "video", Urls = [new MediaUrlCandidate(url)] };
+
+            Assert.Equal(4, await downloader.DownloadTrackAsync(track, path, new RetryPolicy(1), null, null, CancellationToken.None));
+            Assert.Equal(1, calls);
+            Assert.Equal(new byte[] { 5, 6, 7, 8 }, await File.ReadAllBytesAsync(path));
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(5)]
+    public async Task CompleteRangeHeadersCannotMaskAnIncorrectBodyLength(int bodyLength)
+    {
+        const string url = "https://cdn.example/video.m4s";
+        var root = CreateRoot();
+        try
+        {
+            using var client = new HttpClient(new ResponseHandler(_ =>
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new StreamContent(new UnknownLengthStream(new byte[bodyLength]))
+                };
+                response.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, 3, 4);
+                return response;
+            }));
+            var downloader = new HttpRangeDownloader(client);
+            var track = new MediaTrack { Type = TrackType.Video, TrackId = "video", Urls = [new MediaUrlCandidate(url)] };
+
+            var error = await Record.ExceptionAsync(() => downloader.DownloadTrackAsync(track, Path.Combine(root, "video.part"),
+                new RetryPolicy(1), null, null, CancellationToken.None));
+            Assert.True(error is IOException or InvalidDataException);
+        }
+        finally { DeleteRoot(root); }
+    }
+
     [Fact]
     public async Task RejectsWrongPartialRangeWithoutOverwritingExistingBytes()
     {
@@ -251,7 +317,7 @@ public sealed class DownloaderTests
             var downloader = new HttpRangeDownloader(client);
             var track = new MediaTrack { Type = TrackType.Video, TrackId = "video", Urls = [new MediaUrlCandidate(url)] };
 
-            await Assert.ThrowsAsync<IOException>(() => downloader.DownloadTrackAsync(track, path, new RetryPolicy(1), null, null, CancellationToken.None));
+            await Assert.ThrowsAsync<HttpIOException>(() => downloader.DownloadTrackAsync(track, path, new RetryPolicy(1), null, null, CancellationToken.None));
             Assert.Equal(4, await downloader.DownloadTrackAsync(track, path, new RetryPolicy(1), null, null, CancellationToken.None));
             Assert.Equal(new byte[] { 5, 6, 7, 8 }, await File.ReadAllBytesAsync(path));
         }
@@ -503,11 +569,11 @@ public sealed class DownloaderTests
         {
             var response = new HttpResponseMessage(HttpStatusCode.PartialContent)
             {
-                Content = new ByteArrayContent([1, 2, 3, 4])
+                Content = new ByteArrayContent([1, 2])
             };
             response.Content.Headers.ContentRange =
-                new ContentRangeHeaderValue(0, 3, 4);
-            response.Content.Headers.ContentLength = 4;
+                new ContentRangeHeaderValue(0, 1, 4);
+            response.Content.Headers.ContentLength = 2;
             return Task.FromResult(response);
         }
     }

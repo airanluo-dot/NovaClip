@@ -35,6 +35,42 @@ public sealed class SqliteRepositoryTests
     }
 
     [Fact]
+    public async Task MigratesVersionThreeWithoutLosingFailedDownloadsOrHistory()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        var database = Path.Combine(root.FullName, "novaclip.db");
+        try
+        {
+            using var repository = new SqliteDownloadTaskRepository(database);
+            await repository.InitializeAsync();
+            var original = CreateSnapshot() with { State = DownloadTaskState.Failed, ErrorCode = "DOWNLOAD_FAILED" };
+            await repository.UpsertAsync(original);
+            await repository.AddAsync(original);
+            using (var connection = new SqliteConnection($"Data Source={database};Pooling=false"))
+            {
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = """
+                    ALTER TABLE DownloadTasks DROP COLUMN FailedDuring;
+                    ALTER TABLE DownloadHistory DROP COLUMN FailedDuring;
+                    UPDATE SchemaVersion SET Version = 3;
+                    """;
+                command.ExecuteNonQuery();
+            }
+
+            await repository.InitializeAsync();
+            Assert.Equal(original, await repository.GetAsync(original.Id));
+            Assert.Equal(original, Assert.Single(await ((IHistoryRepository)repository).GetAllAsync()));
+            var updated = original with { UpdatedAt = original.UpdatedAt.AddSeconds(1), FailedDuring = DownloadTaskState.Merging };
+            await repository.UpsertAsync(updated);
+            await repository.AddAsync(updated);
+            Assert.Equal(updated, await repository.GetAsync(updated.Id));
+            Assert.Equal(updated, Assert.Single(await ((IHistoryRepository)repository).GetAllAsync()));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
     public async Task MalformedRowDoesNotHideLaterPages()
     {
         var root = Directory.CreateTempSubdirectory();

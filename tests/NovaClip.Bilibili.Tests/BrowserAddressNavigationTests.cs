@@ -63,6 +63,61 @@ public sealed class BrowserAddressNavigationTests
         Assert.False(requests.CanCommit(1));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EnglishEntryKeepsPendingPrimaryWhenDepartingPartSwitchesLanguage(bool cancelledFirst)
+    {
+        var requests = new BrowserAddressNavigation();
+        var englishPrimary = new Uri("https://www.bilibili.com/en/video/BV17x411w7KC/");
+        foreach (var (id, uri) in new[] { (36ul, englishPrimary), (37ul, SecondPart), (38ul, englishPrimary) })
+        {
+            var intent = requests.Request(SecondPart.AbsoluteUri, uri);
+            Assert.Same(intent, requests.TakeForDispatch());
+            Assert.False(requests.RejectSupersededStart(id, uri));
+            Assert.Equal(id, intent.NavigationId);
+        }
+
+        var latest = Assert.IsType<BrowserNavigationIntent>(requests.Current);
+        if (cancelledFirst) Assert.True(latest.ObserveInterruption(38, SecondPart.AbsoluteUri));
+        Assert.False(requests.RejectSupersededStart(39, SecondAlias));
+        Assert.True(latest.SuppressCompetingStart(39, SecondPart.AbsoluteUri, SecondAlias,
+            userInitiated: true, redirected: false, newDocument: true));
+        if (!cancelledFirst) Assert.True(latest.ObserveInterruption(38, SecondPart.AbsoluteUri));
+        Assert.True(latest.TakeRetry());
+        requests.ScheduleRetry(latest);
+        Assert.Same(latest, requests.TakeForDispatch());
+        Assert.Equal(englishPrimary, latest.Target);
+        Assert.False(requests.RejectSupersededStart(40, englishPrimary));
+        Assert.False(latest.TakeRetry());
+    }
+
+    [Fact]
+    public void EnglishEntryAllowsOtherLinksReloadsRedirectsAndExplicitChanges()
+    {
+        var requests = new BrowserAddressNavigation();
+        var englishPrimary = new Uri("https://www.bilibili.com/en/video/BV17x411w7KC/");
+        var latest = requests.Request(SecondPart.AbsoluteUri, englishPrimary);
+        requests.TakeForDispatch();
+        Assert.False(requests.RejectSupersededStart(38, englishPrimary));
+        bool Suppressed(Uri target, ulong id = 39, bool redirected = false, bool newDocument = true) =>
+            latest.SuppressCompetingStart(id, SecondPart.AbsoluteUri, target, true, redirected, newDocument);
+        Assert.False(Suppressed(new Uri("https://www.bilibili.com/en/video/BV1xx411c7mD/?p=2")));
+        Assert.False(Suppressed(new Uri("https://www.bilibili.com/en/video/BV1wD4y1o7AS/?p=3")));
+        Assert.False(Suppressed(new Uri("https://www.bilibili.com/s/video/BV1wD4y1o7AS/?p=2")));
+        Assert.False(Suppressed(SecondPart));
+        Assert.False(Suppressed(SecondAlias, newDocument: false));
+        Assert.False(Suppressed(SecondAlias, id: 38, redirected: true));
+        Assert.False(Suppressed(SecondAlias, redirected: true));
+
+        var explicitAlias = requests.Request(SecondPart.AbsoluteUri, SecondAlias);
+        Assert.Same(explicitAlias, requests.TakeForDispatch());
+        Assert.False(requests.RejectSupersededStart(40, SecondAlias));
+        Assert.False(explicitAlias.SuppressCompetingStart(40, SecondPart.AbsoluteUri, SecondAlias, true, false, true));
+        requests.FinishCurrent();
+        Assert.Null(requests.Current);
+    }
+
     [Fact]
     public void SameDocumentSourceCanAcknowledgeAHostNavigationWithoutAStartingEvent()
     {

@@ -36,7 +36,7 @@ public sealed class MediaRedirectHandler : DelegatingHandler
                         current.Content is not null || !response.Headers.NonValidated.TryGetValues("Location", out var locations))
                         return response;
                     if (redirectCount >= _maxRedirects)
-                        throw new HttpRequestException("The media redirect limit was exceeded.");
+                        throw new HttpRequestException(HttpRequestError.InvalidResponse, "The media redirect limit was exceeded.");
 
                     var source = current.RequestUri;
                     if (locations.Count != 1 || locations.First().Length > MaxUriCharacters ||
@@ -45,7 +45,7 @@ public sealed class MediaRedirectHandler : DelegatingHandler
                         destination.Scheme is not ("http" or "https") ||
                         destination.AbsoluteUri.Length > MaxUriCharacters ||
                         string.IsNullOrWhiteSpace(destination.Host) || !string.IsNullOrEmpty(destination.UserInfo))
-                        throw new HttpRequestException("The media redirect destination is invalid.");
+                        throw new HttpRequestException(HttpRequestError.InvalidResponse, "The media redirect destination is invalid.");
 
                     credentialsStripped |= !SameAuthority(source, destination) ||
                         source.Scheme == "https" && destination.Scheme == "http";

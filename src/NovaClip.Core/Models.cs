@@ -171,6 +171,7 @@ public sealed record DownloadTaskSnapshot
     public required string OutputPath { get; init; }
     public int? SelectedQualityId { get; init; }
     public string? SelectedCodec { get; init; }
+    public DownloadTaskState? FailedDuring { get; init; }
     public string? ErrorCode { get; init; }
     public string? ErrorMessage { get; init; }
     public long DownloadedBytes { get; init; }

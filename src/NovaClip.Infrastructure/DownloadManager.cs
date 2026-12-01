@@ -276,6 +276,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
                 State = shouldResume ? DownloadTaskState.Queued : snapshot.State,
                 OutputPath = reservation.OutputPath,
                 UpdatedAt = NextUpdate(snapshot),
+                FailedDuring = shouldResume ? null : snapshot.FailedDuring,
                 ErrorCode = shouldResume ? null : snapshot.ErrorCode,
                 ErrorMessage = shouldResume ? null : snapshot.ErrorMessage
             };
@@ -371,7 +372,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
             work.Snapshot = work.Snapshot with
             {
                 RunId = runId, State = DownloadTaskState.Queued, UpdatedAt = NextUpdate(work.Snapshot),
-                ErrorCode = null, ErrorMessage = null
+                FailedDuring = null, ErrorCode = null, ErrorMessage = null
             };
             work.CurrentRun = run;
             if (work.PauseRequested || work.CancelRequested) _ = run.RequestStopAsync();
@@ -453,7 +454,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
 
             if (requiresMerge)
             {
-                if (_ffmpeg is null) throw new InvalidOperationException("FFmpeg service is not configured.");
+                if (_ffmpeg is null) throw new FfmpegUnavailableException();
                 if (!await SetStateAsync(work, DownloadTaskState.Merging, run.RunId).ConfigureAwait(false)) return;
                 var staging = Path.Combine(taskRoot, "final-output.tmp");
                 TryDeleteFile(staging);
@@ -469,7 +470,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
                         staging,
                         null,
                         run.StopSource.Token).ConfigureAwait(false);
-                if (!result.Success) throw new InvalidOperationException(result.ErrorMessage ?? "FFmpeg merge failed.");
+                if (!result.Success) throw new FfmpegMergeException();
                 ValidateStagingFile(staging);
                 if (!await SetStateAsync(work, DownloadTaskState.Finalizing, run.RunId).ConfigureAwait(false)) return;
                 await CommitPrimaryAsync(work, staging, run.StopSource.Token).ConfigureAwait(false);
@@ -539,8 +540,9 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
                     {
                         work.Snapshot = work.Snapshot with
                         {
-                            ErrorCode = "DOWNLOAD_FAILED",
-                            ErrorMessage = exception.Message,
+                            FailedDuring = work.Snapshot.State,
+                            ErrorCode = DownloadFailureClassifier.GetCode(exception),
+                            ErrorMessage = null,
                             UpdatedAt = NextUpdate(work.Snapshot)
                         };
                         failed = work.Snapshot;
@@ -562,7 +564,7 @@ public sealed class DownloadManager : IDownloadManager, IDisposable, IAsyncDispo
             else if (failed is not null)
             {
                 await SetStateIfCurrentAsync(work, DownloadTaskState.Failed, run.RunId).ConfigureAwait(false);
-                StartupDiagnosticsAdapter.Error($"Download {work.Request.TaskId:D} failed.", exception);
+                System.Diagnostics.Debug.WriteLine($"Download {work.Request.TaskId:D} failed during {failed.FailedDuring} ({failed.ErrorCode}).");
             }
         }
         finally

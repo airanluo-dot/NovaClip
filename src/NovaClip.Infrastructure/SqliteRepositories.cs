@@ -6,7 +6,7 @@ namespace NovaClip.Infrastructure;
 
 public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHistoryRepository, IDurableObligationStore, IDisposable
 {
-    private const int CurrentSchemaVersion = 3;
+    private const int CurrentSchemaVersion = 4;
     private const int DefaultPageSize = 200;
     private readonly string _databasePath;
     private readonly string _backupPath;
@@ -141,6 +141,13 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
         {
             await EnsureColumnAsync(connection, transaction, "DownloadTasks", "OperationState", "INTEGER NOT NULL DEFAULT 0", token).ConfigureAwait(false);
             await EnsureColumnAsync(connection, transaction, "DownloadHistory", "OperationState", "INTEGER NOT NULL DEFAULT 0", token).ConfigureAwait(false);
+            await SetSchemaVersionAsync(connection, transaction, 3, token).ConfigureAwait(false);
+        }
+
+        if (version < 4)
+        {
+            await EnsureColumnAsync(connection, transaction, "DownloadTasks", "FailedDuring", "INTEGER NULL", token).ConfigureAwait(false);
+            await EnsureColumnAsync(connection, transaction, "DownloadHistory", "FailedDuring", "INTEGER NULL", token).ConfigureAwait(false);
             await SetSchemaVersionAsync(connection, transaction, CurrentSchemaVersion, token).ConfigureAwait(false);
         }
 
@@ -299,8 +306,8 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
             await using var connection = await OpenAsync(token).ConfigureAwait(false);
             await using var command = connection.CreateCommand();
             command.CommandText = $"""
-                INSERT INTO {table} (Id, PageUrl, Title, Status, OperationState, CreatedAt, UpdatedAt, OutputPath, SelectedQualityId, SelectedCodec, ErrorCode, ErrorMessage, DownloadedBytes, TotalBytes, RunId)
-                VALUES ($id, $pageUrl, $title, $status, $operationState, $createdAt, $updatedAt, $outputPath, $quality, $codec, $errorCode, $errorMessage, $downloaded, $total, $runId)
+                INSERT INTO {table} (Id, PageUrl, Title, Status, OperationState, CreatedAt, UpdatedAt, OutputPath, SelectedQualityId, SelectedCodec, ErrorCode, ErrorMessage, DownloadedBytes, TotalBytes, RunId, FailedDuring)
+                VALUES ($id, $pageUrl, $title, $status, $operationState, $createdAt, $updatedAt, $outputPath, $quality, $codec, $errorCode, $errorMessage, $downloaded, $total, $runId, $failedDuring)
                 ON CONFLICT(Id) DO UPDATE SET
                     PageUrl = excluded.PageUrl,
                     Title = excluded.Title,
@@ -314,7 +321,8 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
                     ErrorMessage = excluded.ErrorMessage,
                     DownloadedBytes = excluded.DownloadedBytes,
                     TotalBytes = excluded.TotalBytes,
-                    RunId = excluded.RunId
+                    RunId = excluded.RunId,
+                    FailedDuring = excluded.FailedDuring
                 WHERE excluded.RunId > {table}.RunId
                    OR (excluded.RunId = {table}.RunId AND excluded.UpdatedAt >= {table}.UpdatedAt);
                 """;
@@ -327,7 +335,7 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
         ValidateTableName(table);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT Id, PageUrl, Title, Status, OperationState, CreatedAt, UpdatedAt, OutputPath, SelectedQualityId, SelectedCodec, ErrorCode, ErrorMessage, DownloadedBytes, TotalBytes, RunId FROM {table} WHERE Id = $id";
+        command.CommandText = $"SELECT Id, PageUrl, Title, Status, OperationState, CreatedAt, UpdatedAt, OutputPath, SelectedQualityId, SelectedCodec, ErrorCode, ErrorMessage, DownloadedBytes, TotalBytes, RunId, FailedDuring FROM {table} WHERE Id = $id";
         command.Parameters.AddWithValue("$id", id.ToString("D"));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadSnapshot(reader) : null;
@@ -358,7 +366,7 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
             ? string.Empty
             : "WHERE (UpdatedAt < $beforeUpdatedAt OR (UpdatedAt = $beforeUpdatedAt AND Id < $beforeId))";
         command.CommandText = $"""
-            SELECT Id, PageUrl, Title, Status, OperationState, CreatedAt, UpdatedAt, OutputPath, SelectedQualityId, SelectedCodec, ErrorCode, ErrorMessage, DownloadedBytes, TotalBytes, RunId
+            SELECT Id, PageUrl, Title, Status, OperationState, CreatedAt, UpdatedAt, OutputPath, SelectedQualityId, SelectedCodec, ErrorCode, ErrorMessage, DownloadedBytes, TotalBytes, RunId, FailedDuring
             FROM {table}
             {cursorClause}
             ORDER BY UpdatedAt DESC, Id DESC;
@@ -398,6 +406,7 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
         command.Parameters.AddWithValue("$downloaded", snapshot.DownloadedBytes);
         command.Parameters.AddWithValue("$total", (object?)snapshot.TotalBytes ?? DBNull.Value);
         command.Parameters.AddWithValue("$runId", snapshot.RunId);
+        command.Parameters.AddWithValue("$failedDuring", snapshot.FailedDuring is { } stage ? (int)stage : DBNull.Value);
     }
 
     private static DownloadTaskSnapshot? ReadSnapshot(SqliteDataReader reader)
@@ -427,7 +436,9 @@ public sealed class SqliteDownloadTaskRepository : IDownloadTaskRepository, IHis
                 ErrorMessage = reader.IsDBNull(11) ? null : reader.GetString(11),
                 DownloadedBytes = Math.Max(0, reader.GetInt64(12)),
                 TotalBytes = reader.IsDBNull(13) ? null : reader.GetInt64(13),
-                RunId = reader.IsDBNull(14) ? 0 : Math.Max(0, reader.GetInt64(14))
+                RunId = reader.IsDBNull(14) ? 0 : Math.Max(0, reader.GetInt64(14)),
+                FailedDuring = !reader.IsDBNull(15) && Enum.IsDefined((DownloadTaskState)reader.GetInt32(15))
+                    ? (DownloadTaskState)reader.GetInt32(15) : null
             };
         }
         catch (Exception exception) when (exception is FormatException or InvalidCastException or IndexOutOfRangeException or OverflowException)

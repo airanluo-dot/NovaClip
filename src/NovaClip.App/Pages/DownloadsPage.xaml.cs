@@ -254,6 +254,8 @@ public sealed partial class DownloadsPage : Page
         {
             get
             {
+                if (State == DownloadTaskState.Failed && Snapshot.ErrorCode is { Length: > 0 and <= 48 } code)
+                    return Text.Format("Error_WithCode", code);
                 var localized = Text.GetString("DownloadState_" + State);
                 return string.IsNullOrWhiteSpace(localized) ? State.ToString() : localized;
             }

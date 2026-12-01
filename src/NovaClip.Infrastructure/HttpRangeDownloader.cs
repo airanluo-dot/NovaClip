@@ -239,7 +239,7 @@ public sealed class HttpRangeDownloader : IDownloadEngine
                     if (result is long size)
                     {
                         if (track.Size is > 0 && size != track.Size)
-                            throw new IOException($"Expected {track.Size} file bytes but received {size}.");
+                            throw new HttpIOException(HttpRequestError.InvalidResponse, $"Expected {track.Size} file bytes but received {size}.");
                         return size;
                     }
                 }
@@ -311,40 +311,47 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         }
 
         if (response.Content.Headers.ContentEncoding.Any(value => !value.Equals("identity", StringComparison.OrdinalIgnoreCase)))
-            throw new HttpRequestException("The server returned an encoded representation despite the identity request.", null, HttpStatusCode.PreconditionFailed);
+            throw new HttpRequestException(HttpRequestError.InvalidResponse, "The server returned an encoded representation despite the identity request.", null, HttpStatusCode.PreconditionFailed);
 
-        var append = existingLength > 0 && response.StatusCode == HttpStatusCode.PartialContent;
-        if (response.StatusCode == HttpStatusCode.PartialContent && !append)
+        var partialResponse = response.StatusCode == HttpStatusCode.PartialContent;
+        var range = response.Content.Headers.ContentRange;
+        var contentLength = response.Content.Headers.ContentLength;
+        // Some media servers describe a complete GET using 206. Such a response can
+        // replace a saved prefix only when its headers describe the entire entity.
+        var fullRange = partialResponse && range is { From: 0, Length: > 0 } &&
+            range.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase) &&
+            range.To == range.Length - 1 && (!contentLength.HasValue || contentLength == range.Length);
+        var append = partialResponse && !fullRange && existingLength > 0;
+        if (partialResponse && !fullRange && !append)
         {
-            throw new HttpRequestException("The server returned a partial response without a resumable partial file.", null, HttpStatusCode.PreconditionFailed);
+            throw new HttpRequestException(HttpRequestError.InvalidResponse, "The server returned a partial response without a resumable partial file.", null, HttpStatusCode.PreconditionFailed);
         }
 
-        long? totalLength = response.Content.Headers.ContentLength;
+        long? totalLength = fullRange ? range!.Length : contentLength;
         if (append)
         {
-            var range = response.Content.Headers.ContentRange;
             totalLength = range?.Length ?? metadata?.TotalLength ?? (track.Size is > 0 ? track.Size : null);
             if (range is null || !range.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase) ||
                 range.From != existingLength || totalLength is not > 0 || range.To != totalLength - 1 ||
                 (response.Content.Headers.ContentLength is long bodyLength && bodyLength != totalLength - existingLength))
             {
-                throw new HttpRequestException("The server returned a partial response for the wrong byte range.", null, HttpStatusCode.PreconditionFailed);
+                throw new HttpRequestException(HttpRequestError.InvalidResponse, "The server returned a partial response for the wrong byte range.", null, HttpStatusCode.PreconditionFailed);
             }
 
             if (metadata is null || !ResponseMatchesMetadata(response, metadata))
             {
-                throw new HttpRequestException("The media resource validator changed while resuming.", null, HttpStatusCode.PreconditionFailed);
+                throw new HttpRequestException(HttpRequestError.InvalidResponse, "The media resource validator changed while resuming.", null, HttpStatusCode.PreconditionFailed);
             }
         }
 
         var startingLength = append ? existingLength : 0L;
         if (append && metadata?.TotalLength is > 0 && totalLength is > 0 && totalLength != metadata.TotalLength.Value)
         {
-            throw new HttpRequestException("The media resource length changed while resuming.", null, HttpStatusCode.PreconditionFailed);
+            throw new HttpRequestException(HttpRequestError.InvalidResponse, "The media resource length changed while resuming.", null, HttpStatusCode.PreconditionFailed);
         }
         if (track.Size is > 0 && totalLength.HasValue && totalLength != track.Size.Value)
         {
-            throw new IOException($"Expected {track.Size.Value} media bytes but the response declares {totalLength}.");
+            throw new HttpIOException(HttpRequestError.InvalidResponse, $"Expected {track.Size.Value} media bytes but the response declares {totalLength}.");
         }
 
         var nextMetadata = new ResumeMetadata(
@@ -376,7 +383,7 @@ public sealed class HttpRangeDownloader : IDownloadEngine
         }
 
         await output.FlushAsync(cancellationToken).ConfigureAwait(false);
-        if (expectedLength.HasValue && downloaded != expectedLength) throw new IOException($"Expected {expectedLength} bytes but received {downloaded}.");
+        if (expectedLength.HasValue && downloaded != expectedLength) throw new HttpIOException(HttpRequestError.ResponseEnded, $"Expected {expectedLength} bytes but received {downloaded}.");
 
         TryDelete(metadataPath);
         if (!expectedLength.HasValue)

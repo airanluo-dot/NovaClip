@@ -26,15 +26,27 @@ internal sealed class BrowserNavigationIntent(string? source, Uri target, Uri? p
 
     public bool SuppressOutgoing(string? initiator, Uri destination, bool userInitiated)
     {
-        if (userInitiated || !Uri.TryCreate(initiator, UriKind.Absolute, out var origin) ||
+        if (!Uri.TryCreate(initiator, UriKind.Absolute, out var origin) ||
             !IsDepartingVideo(origin) || !SameVideoPart(origin, destination) ||
             SameVideoPart(Target, destination)) return false;
+        if (userInitiated)
+        {
+            // WebView can mark a language rewrite of the departing video as a
+            // user gesture. Both paths above are already verified public routes.
+            var from = origin.Segments[1];
+            var to = destination.Segments[1];
+            if (!NavigationId.HasValue || from == to || from == "s/" || to == "s/") return false;
+        }
         // A cancellation without a competing start restores the original page.
         // Only associate an immediately following callback with that cancellation.
         if (_cancelledAt is long timestamp && Stopwatch.GetElapsedTime(timestamp) > TimeSpan.FromSeconds(1)) return false;
         _suppressed = true;
         return true;
     }
+
+    public bool SuppressCompetingStart(ulong id, string? source, Uri destination, bool userInitiated,
+        bool redirected, bool newDocument) =>
+        id != NavigationId && !redirected && newDocument && SuppressOutgoing(source, destination, userInitiated);
 
     public bool ObserveInterruption(ulong id, string? survivingSource)
     {
@@ -60,8 +72,6 @@ internal sealed class BrowserNavigationIntent(string? source, Uri target, Uri? p
     private bool IsDepartingVideo(Uri uri) =>
         (_outgoing is not null && SameVideoPart(_outgoing, uri)) ||
         (previousTarget is not null && SameVideoPart(previousTarget, uri));
-
-
 }
 
 // Issue only the latest address queued on this dispatcher turn. Before sending

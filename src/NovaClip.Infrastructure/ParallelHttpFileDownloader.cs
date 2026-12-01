@@ -127,7 +127,7 @@ public sealed class ParallelHttpFileDownloader(HttpClient client, TimeSpan? idle
                         }
                     }
                     await output.FlushAsync(token).ConfigureAwait(false);
-                    if (existing != part.Length) throw new IOException("File part ended prematurely.");
+                    if (existing != part.Length) throw new HttpIOException(HttpRequestError.ResponseEnded, "File part ended prematurely.");
                     return existing;
                 }, retryPolicy, IsTransient, stop.Token).ConfigureAwait(false);
             }

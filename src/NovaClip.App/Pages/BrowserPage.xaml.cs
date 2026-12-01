@@ -241,7 +241,8 @@ public sealed partial class BrowserPage : Page, IDisposable
         }
         if (_addresses.Current is { } intent && intent.NavigationId != args.NavigationId)
         {
-            if (intent.SuppressOutgoing(sender.Source, uri, args.IsUserInitiated))
+            if (intent.SuppressCompetingStart(args.NavigationId, sender.Source, uri, args.IsUserInitiated,
+                    args.IsRedirected, args.NavigationKind == CoreWebView2NavigationKind.NewDocument))
             {
                 args.Cancel = true;
                 StartupDiagnostics.Info("Browser.OutgoingVideoNavigationSuppressed");

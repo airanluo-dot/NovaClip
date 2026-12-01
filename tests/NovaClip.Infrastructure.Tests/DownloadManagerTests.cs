@@ -173,6 +173,7 @@ public sealed class DownloadManagerTests
             var result = await completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             Assert.Equal(2, engine.Attempts);
+            Assert.Null(result.FailedDuring);
             Assert.Null(result.ErrorCode);
             Assert.Null(result.ErrorMessage);
             Assert.Equal(new byte[] { 1 }, await File.ReadAllBytesAsync(result.OutputPath));
@@ -433,6 +434,30 @@ public sealed class DownloadManagerTests
     }
 
     [Fact]
+    public async Task FailedMuxCapturesTheStageWithoutPublishingFfmpegOutput()
+    {
+        var root = CreateRoot();
+        try
+        {
+            await using var manager = new DownloadManager(new DashStagingEngine(), new FakeFfmpegService(fail: true));
+            var failed = new TaskCompletionSource<DownloadTaskSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.TaskChanged += (_, snapshot) =>
+            {
+                if (snapshot.State == DownloadTaskState.Failed) failed.TrySetResult(snapshot);
+            };
+            var request = CreateVideoRequest(root);
+            var audio = new MediaTrack { Type = TrackType.Audio, TrackId = "audio", Urls = request.VideoTrack!.Urls };
+            await manager.EnqueueAsync(request with { AudioTrack = audio, MergeAfterDownload = true });
+            var result = await failed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("DOWNLOAD_FFMPEG_FAILED", result.ErrorCode);
+            Assert.Equal(DownloadTaskState.Merging, result.FailedDuring);
+            Assert.Equal(2, result.DownloadedBytes);
+            Assert.Null(result.ErrorMessage);
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Fact]
     public async Task LegacyDurlTaskCommitsThroughDownloadManager()
     {
         var root = CreateRoot();
@@ -572,13 +597,14 @@ public sealed class DownloadManagerTests
         }
     }
 
-    private sealed class FakeFfmpegService : IFfmpegService
+    private sealed class FakeFfmpegService(bool fail = false) : IFfmpegService
     {
         public bool Called { get; private set; }
 
         public async Task<FfmpegResult> MergeAsync(string videoPath, string audioPath, string outputPath, IProgress<double>? progress, CancellationToken cancellationToken)
         {
             Called = true;
+            if (fail) return new FfmpegResult(false, 1, null, $"Unable to open private input at {videoPath}.");
             await File.WriteAllBytesAsync(outputPath, [4, 2], cancellationToken);
             return new FfmpegResult(true, 0, outputPath);
         }

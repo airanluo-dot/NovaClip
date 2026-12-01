@@ -267,6 +267,8 @@ internal static class BrowserMediaAcceptance
                 if (task?.State is DownloadTaskState.Completed or DownloadTaskState.Failed or DownloadTaskState.Cancelled) break;
                 await Task.Delay(500);
             }
+            if (task is not null)
+                report.Download = new(task.State.ToString(), task.FailedDuring?.ToString(), task.DownloadedBytes, task.TotalBytes, task.ErrorCode);
             if (task?.State != DownloadTaskState.Completed)
                 throw new AcceptanceFailure(task?.ErrorCode ?? "REAL_DOWNLOAD_NOT_COMPLETED");
             if (!File.Exists(task.OutputPath) || new FileInfo(task.OutputPath).Length == 0)
@@ -542,6 +544,7 @@ internal static class BrowserMediaAcceptance
         public double ElapsedMs { get; set; }
         public double AppCpuMs { get; set; }
         public long AppPeakWorkingSetBytes { get; set; }
+        public DownloadEvidence? Download { get; set; }
         public long? OutputBytes { get; set; }
         public string? OutputSha256 { get; set; }
         public string? DownloadDirectoryRelative { get; set; }
@@ -549,6 +552,7 @@ internal static class BrowserMediaAcceptance
         public string? JsonField { get; set; }
     }
 
+    private sealed record DownloadEvidence(string State, string? FailedDuring, long DownloadedBytes, long? TotalBytes, string? ErrorCode);
     private sealed record ObservedRoute(string Kind, string? VideoId, int Page);
     private sealed record NativeNavigation(ulong Id, ObservedRoute? SourceRoute, ObservedRoute? TargetRoute, bool UserInitiated, bool Redirected, bool Cancelled);
 
