@@ -20,7 +20,7 @@ function harness(options = {}) {
   // URL's getters are not enumerable; use an explicit location snapshot.
   const setLocation = (href) => {
     const url = new URL(href);
-    Object.assign(location, { href: url.href, hostname: url.hostname, pathname: url.pathname, search: url.search });
+    Object.assign(location, { href: url.href, origin: url.origin, hostname: url.hostname, pathname: url.pathname, search: url.search });
   };
   setLocation(options.url || "https://www.bilibili.com/video/BV1CURRENT");
   const addEventListener = (name, callback) => {
@@ -524,4 +524,51 @@ test("cached script metadata is retired when a different video owns the page", a
   await h.flush();
   assert.equal(h.context().cid, null);
   assert.equal(h.media().length, 1);
+});
+
+test("known public share and locale routes retain the requested video's exact part", () => {
+  const bvid = "BV17x411w7KC";
+  const metadata = state(bvid, [{ page: 1, cid: 101 }, { page: 2, cid: 102 }]);
+  for (const prefix of ["s", "en", "en-US", "zh-CN", "zh-TW"]) {
+    const url = `https://www.bilibili.com/${prefix}/video/${bvid}/?p=2`;
+    const h = harness({ url, state: metadata, playinfo: playback(102) });
+    assert.equal(h.context()?.url, url);
+    assert.equal(h.context().page, 2);
+    assert.equal(h.context().cid, 102);
+    assert.equal(h.media().at(-1)?.payload.cid, 102);
+  }
+});
+
+test("an AV share link resolves only matching AID and existing part metadata", async () => {
+  const metadata = state();
+  const url = "https://www.bilibili.com/s/video/AV11";
+  const h = harness({ url, state: metadata, playinfo: playback(101) });
+  assert.equal(h.context()?.aid, 11);
+  assert.equal(h.media().at(-1)?.payload.cid, 101);
+  h.history.pushState({}, "", "?p=2");
+  await h.flush();
+  assert.equal(h.context().cid, null);
+  assert.equal(h.media().length, 1);
+  assert.equal(h.requests.length, 0);
+  h.history.pushState({}, "", "/s/video/av12");
+  await h.flush();
+  assert.equal(h.context().cid, null);
+  assert.equal(h.media().length, 1);
+});
+
+test("lookalike public routes and alternate origins cannot adopt page globals", async () => {
+  const id = "BV17x411w7KC";
+  for (const url of [
+    `https://www.bilibili.com/random/video/${id}`, `https://www.bilibili.com/a/s/video/${id}`,
+    `https://www.bilibili.com/S/video/${id}`, `https://www.bilibili.com/zh-US/video/${id}`,
+    `https://www.bilibili.com/s/video/${id}/extra`, "https://www.bilibili.com/s/video/BVshort",
+    `https://space.bilibili.com/s/video/${id}`, `https://www.bilibili.com:8443/s/video/${id}`,
+    `http://www.bilibili.com/s/video/${id}`
+  ]) {
+    const h = harness({ url, state: state(id), playinfo: playback(101) });
+    await h.window.__novaClipProbeMedia();
+    assert.equal(h.context(), undefined, url);
+    assert.equal(h.media().length, 0, url);
+    assert.equal(h.requests.length, 0, url);
+  }
 });

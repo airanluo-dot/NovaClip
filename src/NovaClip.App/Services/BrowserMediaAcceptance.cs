@@ -3,9 +3,9 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using NovaClip.App.Pages;
-using NovaClip.Bilibili;
 using NovaClip.Contracts;
 using NovaClip.Core;
+using static NovaClip.App.BrowserAcceptanceVideoRoute;
 
 namespace NovaClip.App;
 
@@ -288,7 +288,7 @@ internal static class BrowserMediaAcceptance
                 snapshot = browser.AcceptanceSnapshot;
                 probes++;
                 if (browser.IsPageBridgeReady && snapshot.Page?.NavigationGeneration == probeGeneration &&
-                    playback is { HasVideo: true } && IsRequestedPage(playback, uri, snapshot.Page))
+                    playback is { HasVideo: true } && MatchesDocument(uri, playback.TrustedOrigin, playback.Path, playback.PageNumber, browser.CurrentDocumentSource, snapshot.Page))
                 {
                     matchingVideoSamples++;
                     report.Playback = playback;
@@ -333,7 +333,7 @@ internal static class BrowserMediaAcceptance
         var route = lastProbe is { TrustedOrigin: true } ? PublicVideoRoute(lastProbe.Path) : null;
         Uri.TryCreate(browser.CurrentDocumentSource, UriKind.Absolute, out var nativeSource);
         report.FailedPlaybackPhase = new(phase, afterGeneration, currentPage?.NavigationGeneration, browser.IsPageBridgeReady,
-            probes, matchingVideoSamples, lastProbe is null ? null : IsRequestedPage(lastProbe, uri, currentPage),
+            probes, matchingVideoSamples, lastProbe is null ? null : MatchesDocument(uri, lastProbe.TrustedOrigin, lastProbe.Path, lastProbe.PageNumber, browser.CurrentDocumentSource, currentPage),
             lastProbe?.HasVideo, lastProbe?.DocumentState, lastProbe?.Paused, lastProbe?.ReadyState, lastProbe?.CurrentTime,
             lastProbe?.ErrorCode, lastProbe?.PlayAttemptError, lastProbe?.TrustedOrigin, route, lastProbe?.PageNumber,
             lastProbe?.TrustedOrigin == true ? ClassifyPath(lastProbe.Path) : null,
@@ -373,71 +373,26 @@ internal static class BrowserMediaAcceptance
 
     private static Uri ValidateVideoUri(string input)
     {
-        if (!Uri.TryCreate(input, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
-            !uri.Host.Equals("www.bilibili.com", StringComparison.OrdinalIgnoreCase) ||
-            !System.Text.RegularExpressions.Regex.IsMatch(uri.AbsolutePath, @"^/video/(BV[0-9A-Za-z]+|av[0-9]+)/?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ||
-            !string.IsNullOrEmpty(uri.UserInfo))
+        if (!Uri.TryCreate(input, UriKind.Absolute, out var uri) || !IsTrustedVideoOrigin(uri) ||
+            PublicVideoRoute(uri.AbsolutePath) is null)
             throw new AcceptanceFailure("ACCEPTANCE_REQUIRES_NORMAL_BILIBILI_VIDEO_URL", blocked: true);
         // Keep only the public multipart selector. Tracking/authentication queries never reach the report.
         return new UriBuilder(uri) { Query = "p=" + GetPageNumber(uri), Fragment = string.Empty }.Uri;
-    }
-
-    private static int GetPageNumber(Uri uri)
-    {
-        foreach (var component in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var pair = component.Split('=', 2);
-            if (pair[0] == "p" && pair.Length == 2 && int.TryParse(pair[1], out var value) && value > 0) return value;
-        }
-        return 1;
-    }
-
-    private static string? PublicVideoRoute(string path)
-    {
-        var match = System.Text.RegularExpressions.Regex.Match(path, @"^/video/(BV[0-9A-Za-z]{10}|av[0-9]{1,19})/?$",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-        return match.Success ? match.Groups[1].Value : null;
     }
 
     private static string ClassifyPath(string path)
     {
         if (path == "/") return "home";
         var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        // Report known public route names and shapes without user-derived segments.
+        // Report short public route prefixes only when they lead to a video ID.
+        // Keep arbitrary paths, tracking parameters and query values out of reports.
+        if (segments.Length == 3 && segments[1] == "video" && PublicVideoRoute("/video/" + segments[2]) is not null &&
+            System.Text.RegularExpressions.Regex.IsMatch(segments[0], "^[a-zA-Z]{1,8}(-[a-zA-Z]{2,4})?$"))
+            return segments[0] + "/video/video-id";
         return string.Join("/", segments.Take(5).Select(segment =>
-            segment is "video" or "list" or "medialist" or "festival" or "blackboard" or "bangumi" or "play" or "index.html" or "watchlater" or "cheese"
+            segment is "s" or "en" or "en-US" or "zh-CN" or "zh-TW" or "video" or "list" or "medialist" or "festival" or "blackboard" or "bangumi" or "play" or "index.html" or "watchlater" or "cheese"
                 ? segment : PublicVideoRoute("/video/" + segment) is not null ? "video-id" : "other"));
     }
-
-    private static bool IsRequestedPage(PlaybackEvidence evidence, Uri requested, PageIdentity? page)
-    {
-        if (!evidence.TrustedOrigin || evidence.PageNumber != GetPageNumber(requested)) return false;
-        var actual = new UriBuilder(requested) { Path = evidence.Path, Query = "p=" + evidence.PageNumber }.Uri;
-        if (BilibiliMediaIdentity.IsSamePage(actual, requested)) return true;
-        var id = requested.AbsolutePath.TrimEnd('/').Split('/')[^1];
-        // Bilibili can canonicalize an AV address to BV. Match its trusted current
-        // page AID as well as the actual playback path, rather than rejecting the redirect.
-        return id.StartsWith("av", StringComparison.OrdinalIgnoreCase) && long.TryParse(id[2..], out var aid) &&
-            page?.Aid == aid && Uri.TryCreate(page.PageUrl, UriKind.Absolute, out var canonical) &&
-            BilibiliMediaIdentity.IsSamePage(canonical, actual);
-    }
-
-    private static bool MatchesRequestedMedia(PageIdentity? page, MediaDescriptor media, Uri requested)
-    {
-        if (page is null || !Uri.TryCreate(page.PageUrl, UriKind.Absolute, out var pageUri) ||
-            !pageUri.Host.Equals("www.bilibili.com", StringComparison.OrdinalIgnoreCase) ||
-            GetPageNumber(pageUri) != GetPageNumber(requested) ||
-            page.Cid is null || page.Cid != media.Cid) return false;
-        var id = requested.AbsolutePath.TrimEnd('/').Split('/')[^1];
-        return id.StartsWith("BV", StringComparison.OrdinalIgnoreCase)
-            ? BilibiliMediaIdentity.IsSamePage(pageUri, requested) && SameBvid(id, media.Bvid) && SameBvid(page.Bvid, media.Bvid)
-            : long.TryParse(id[2..], out var aid) && media.Aid == aid && page.Aid == aid;
-    }
-
-    private static bool SameBvid(string? left, string? right) =>
-        left is not null && right is not null && left.Length >= 2 && right.Length >= 2 &&
-        left.StartsWith("BV", StringComparison.OrdinalIgnoreCase) && right.StartsWith("BV", StringComparison.OrdinalIgnoreCase) &&
-        left.AsSpan(2).SequenceEqual(right.AsSpan(2));
 
     private static DetectionEvidence SafeSnapshot(MediaDetectionSnapshot snapshot, bool cardReady) =>
         new(snapshot.State.ToString(), snapshot.Page?.NavigationGeneration, snapshot.Page?.Bvid, snapshot.Page?.Aid,

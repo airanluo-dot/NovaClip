@@ -25,7 +25,9 @@
   const canonicalBvid = (value) => typeof value === "string" && /^bv/i.test(value) ? `BV${value.slice(2)}` : value || "";
   const sameBvid = (left, right) => canonicalBvid(left) === canonicalBvid(right);
   const route = () => {
-    const video = location.pathname.match(/^\/video\/(BV[0-9a-z]+|av\d+)(?:\/|$)/i);
+    const video = location.pathname.match(/^\/video\/(BV[0-9a-z]+|av\d+)(?:\/|$)/i) ||
+      (location.origin === "https://www.bilibili.com" &&
+        location.pathname.match(/^\/(?:s|en|en-US|zh-CN|zh-TW)\/video\/([Bb][Vv][0-9A-Za-z]{10}|[Aa][Vv][0-9]{1,19})\/?$/));
     const bangumi = location.pathname.match(/^\/bangumi\/play\/(ep|ss)(\d+)(?:\/|$)/i);
     const page = number(new URLSearchParams(location.search).get("p")) || 1;
     const kind = video ? "video" : bangumi ? "bangumi" : "other";
