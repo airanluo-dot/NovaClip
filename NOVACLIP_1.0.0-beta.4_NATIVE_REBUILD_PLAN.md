@@ -2,51 +2,17 @@
 
 # NovaClip 1.0.0-beta.4 — Native Windows Rebuild 项目规划
 
-> **文档性质：强制执行的下一测试版主规划**
->
-> 目标版本：`1.0.0-beta.4`
->
-> 代号：`Native Windows Rebuild`
->
-> 本文档专门用于 **彻底重构 NovaClip 当前测试版**。它不是对 beta.3 做表面修补，而是重新建立应用外壳、浏览器体验、下载探测、设置系统、本地化、扩展接口和 Windows 11 设计体系。
->
-> **从本版本开始，任何“能编译就算完成”“进程不退出就算能启动”“先把按钮堆上去以后再整理”的实现方式都不再接受。**
->
-> 当前 `PROJECT_PLAN.md` 可继续作为早期业务逻辑/下载行为参考，但对于 **UI、应用结构、浏览器、设置、本地化、扩展架构、Windows 11 设计规范和验收标准**，以本文档为最高优先级。
+> 本文记录 1.0.0-beta.4 的重构范围。仅在用户明确要求复现该版本时使用第 58 节。维护后续版本时保留已经交付的功能，以当前任务、源码和适用的发布要求为准。
 
 ---
 
-# 0. Codex 执行总命令
+# 0. beta.4 重构与验收
 
-Codex 获取本文件后应直接开始，不再向用户询问技术路线，不允许以权限、macOS 环境或 Windows 专属 API 为理由中断。
+从用户指定的基线核对已有实现和 P0 缺项。原开发分支为 `refactor/beta.4-native-rebuild`。保留经验证的下载、SQLite、Range、重试、PlayURL 规范化和更新逻辑。
 
-执行时必须遵守：
+重构范围包括 WinUI 3 外壳、主窗口、标题栏、导航、浏览器宿主与导航策略、媒体探测协调、设置、本地化和 Windows 服务组合。用页面加载和实际交互验证界面可用性。
 
-1. 从当前 `main` 创建开发分支：
-   - `refactor/beta.4-native-rebuild`
-2. 把当前 UI 层视为 **Legacy UI**，不得继续在现有混乱结构上叠补丁。
-3. 可复用已经有自动化测试证明正确的：
-   - 下载核心
-   - SQLite
-   - Range 下载
-   - Retry
-   - PlayURL normalizer
-   - 更新器中的可复用逻辑
-4. 必须重新建立：
-   - WinUI 3 App Shell
-   - MainWindow
-   - TitleBar
-   - Navigation
-   - Browser host
-   - Browser navigation policy
-   - Media detection coordinator
-   - Settings UI
-   - Localization resources
-   - Windows-specific service composition
-5. Windows 专属编译和真实启动验证全部通过 GitHub Actions Windows Runner 完成。
-6. 每次 CI 失败都必须读取日志并继续修复。
-7. **不得在 CI 没有验证真实 UI 成功加载时发布 beta.4。**
-8. beta.4 Release 必须在所有 P0 验收项完成后才能创建。
+在 GitHub Actions Windows Runner 验证 Windows 构建和真实启动。依据日志修复失败项。权限或环境受限时，继续独立工作并标明未验证项。只有 CI 证明真实 UI 加载成功且所有 P0 条件满足后，才可按授权发布 beta.4。
 
 ---
 
@@ -2531,16 +2497,12 @@ NovaClip 不应成为：
 
 ---
 
-# 58. Codex 开始执行时的最短提示词
+# 58. 复现 beta.4 的启动提示词
 
 ```text
-严格按照 NOVACLIP_1.0.0-beta.4_NATIVE_REBUILD_PLAN.md 执行 NovaClip 1.0.0-beta.4 Native Windows Rebuild。
-
-这不是对 beta.3 UI 做补丁，而是重构应用层。保留经过测试的下载/解析/持久化核心能力，但重新建立 NovaClip.Contracts / Core / Bilibili / Infrastructure / Windows / App 边界，并从新的 WinUI 3 Windows 11 Shell 开始。
-
-必须完成 Windows 11 原生设计、浏览器单窗口导航和 NewWindowRequested 处理、媒体探测 pipeline、清晰设置 UX、所有用户文字 Resources.resw 软编码、API surface 和未来 capability contracts。
-
-不要因为当前环境是 macOS 停止。所有 WinUI/WebView2 真实编译、页面加载、resources.pri、浏览器行为和启动验证通过 GitHub Actions Windows Runner 完成。持续读取 CI 结果并修复，直到 beta.4 Release Gate 全部满足。Release Gate 未满足不得发布 beta.4。
+请按 NOVACLIP_1.0.0-beta.4_NATIVE_REBUILD_PLAN.md 完成 beta.4 应用层重构，保留已验证的核心能力。
+对照 P0 条件检查单窗口导航、NewWindowRequested、媒体探测、设置、本地化及模块边界。用 Windows CI 验证真实启动、页面加载、resources.pri 和 WebView2 行为。
+说明尚待验证的项目。满足全部发布条件后按授权发布。
 ```
 
 ---
